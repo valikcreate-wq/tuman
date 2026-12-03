@@ -4,13 +4,16 @@
   // Вне Tauri (просто в браузере) окна нет: кнопки ничего не делают.
   const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const win = inTauri ? getCurrentWindow() : null;
+  // На Mac у окна свои кнопки (светофор слева), наши там не нужны.
+  const isMac = typeof navigator !== "undefined" && /Mac/.test(navigator.platform || navigator.userAgent);
 </script>
 
-<header class="bar" data-tauri-drag-region>
+<header class="bar" class:mac={isMac} data-tauri-drag-region>
   <div class="brand" data-tauri-drag-region>
     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18 9 8l4 6 3-4 5 8z"></path><path d="M2 21h20"></path></svg>
     Туман
   </div>
+  {#if !isMac}
   <div class="ctrls">
     <button aria-label="Свернуть" onclick={() => win?.minimize()}>
       <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M1 6h10" stroke="currentColor"></path></svg>
@@ -22,6 +25,7 @@
       <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" stroke="currentColor"></path></svg>
     </button>
   </div>
+  {/if}
 </header>
 
 <style>
@@ -32,6 +36,9 @@
     justify-content: space-between;
     padding: 0 2px 0 6px;
     flex-shrink: 0;
+  }
+  .bar.mac {
+    padding-left: 78px;
   }
   .brand {
     display: flex;
