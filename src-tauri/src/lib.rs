@@ -23,6 +23,11 @@ struct Settings {
     input: Option<String>,
     output: Option<String>,
     open_mic: bool,
+    #[serde(default)]
+    noise: audio::Noise,
+    /// Громкость друзей для меня: ключ компа → 0.0..2.0
+    #[serde(default)]
+    volumes: std::collections::HashMap<String, f32>,
 }
 
 struct Core {
@@ -92,6 +97,8 @@ struct Me {
     #[serde(flatten)]
     state: StateView,
     open_mic: bool,
+    noise: audio::Noise,
+    volumes: std::collections::HashMap<String, f32>,
     input: Option<String>,
     output: Option<String>,
 }
@@ -100,7 +107,7 @@ struct Me {
 async fn get_me(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Me, String> {
     let net = core.net(&app).await?;
     let s = core.settings.lock().unwrap().clone();
-    Ok(Me { state: net.state(), open_mic: s.open_mic, input: s.input, output: s.output })
+    Ok(Me { state: net.state(), open_mic: s.open_mic, noise: s.noise, volumes: s.volumes, input: s.input, output: s.output })
 }
 
 fn clean_nick(nick: &str) -> Result<String, String> {
@@ -234,6 +241,34 @@ fn read_theme_file(path: String) -> Result<String, String> {
     std::fs::read_to_string(p).map_err(|_| "не удалось прочитать файл темы".to_string())
 }
 
+#[tauri::command]
+fn set_noise(core: State<'_, Arc<Core>>, level: audio::Noise) {
+    core.audio.set_noise(level);
+    core.settings.lock().unwrap().noise = level;
+    core.save();
+}
+
+#[tauri::command]
+fn mic_test(core: State<'_, Arc<Core>>) {
+    core.audio.start_mic_test();
+}
+
+#[tauri::command]
+fn mic_test_state(core: State<'_, Arc<Core>>) -> &'static str {
+    core.audio.mic_test_state()
+}
+
+/// Громкость друга только для меня: 0..200%.
+#[tauri::command]
+fn set_volume(core: State<'_, Arc<Core>>, id: String, volume: f32) -> Result<(), String> {
+    let key: iroh::PublicKey = id.parse().map_err(|_| "неверный ключ".to_string())?;
+    let v = volume.clamp(0.0, 2.0);
+    core.audio.set_volume(*key.as_bytes(), v);
+    core.settings.lock().unwrap().volumes.insert(id, v);
+    core.save();
+    Ok(())
+}
+
 /// Показать главное окно (из трея).
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -287,6 +322,12 @@ pub fn run() {
 
             let audio = Audio::new();
             audio.set_open_mic(settings.open_mic);
+            audio.set_noise(settings.noise);
+            for (id, v) in &settings.volumes {
+                if let Ok(k) = id.parse::<iroh::PublicKey>() {
+                    audio.set_volume(*k.as_bytes(), *v);
+                }
+            }
             let core = Arc::new(Core {
                 data_dir: dir,
                 audio: audio.clone(),
@@ -335,6 +376,10 @@ pub fn run() {
             list_members,
             revoke,
             write_theme_file,
+            set_noise,
+            mic_test,
+            mic_test_state,
+            set_volume,
             read_theme_file,
             send_chat,
             list_devices,

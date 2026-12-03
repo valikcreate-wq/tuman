@@ -83,13 +83,29 @@
   let inputDev = $state("");
   let outputDev = $state("");
   let nickDraft = $state("");
+  let noise = $state("mid");
+  let testState = $state("");
+
+  async function setNoise(level: string) {
+    noise = level;
+    if (inTauri) await invoke("set_noise", { level });
+  }
+  async function micTest() {
+    await invoke("mic_test");
+    testState = "recording";
+    const tick = setInterval(async () => {
+      testState = await invoke<string>("mic_test_state");
+      if (!testState) clearInterval(tick);
+    }, 250);
+  }
 
   onMount(async () => {
     if (!inTauri) return;
     devices = await invoke<Devices>("list_devices");
-    const me = await invoke<{ input: string | null; output: string | null }>("get_me");
+    const me = await invoke<{ input: string | null; output: string | null; noise: string }>("get_me");
     inputDev = me.input ?? "";
     outputDev = me.output ?? "";
+    noise = me.noise;
   });
 
   async function applyDevices() {
@@ -253,8 +269,27 @@
         <div class="label">Режим микрофона</div>
         <div class="seg">
           <button class:on={!openMic} onclick={() => onVoiceMode(false)}>Push-to-talk (V)</button>
-          <button class:on={openMic} onclick={() => onVoiceMode(true)}>Всегда включён</button>
+          <button class:on={openMic} onclick={() => onVoiceMode(true)}>По голосу</button>
         </div>
+        <div class="hint">
+          {openMic ? "Микрофон включается сам, когда ты говоришь. Шум вентилятора и клавиатуры его не включает." : "Говоришь, пока держишь V. Буква В/М при этом печатается как обычно."}
+        </div>
+
+        <div class="label">Шумодав</div>
+        <div class="seg">
+          {#each [["off", "Выкл"], ["low", "Слабый"], ["mid", "Средний"], ["high", "Сильный"]] as [id, label]}
+            <button class:on={noise === id} onclick={() => setNoise(id)}>{label}</button>
+          {/each}
+        </div>
+        <div class="hint">Убирает вентилятор, клавиатуру, шум улицы. Сильный может немного «срезать» тихий голос.</div>
+
+        <div class="label">Проверить себя</div>
+        <div class="row">
+          <button class="btn acc" onclick={micTest} disabled={!inTauri || !!testState}>
+            {testState === "recording" ? "Говори... (3 сек)" : testState === "playing" ? "Слушай себя" : "Проверить себя"}
+          </button>
+        </div>
+        <div class="hint">Запишет 3 секунды и проиграет так, как тебя слышат друзья. Друзьям в это время ничего не уходит.</div>
       {/if}
     </div>
 

@@ -43,6 +43,13 @@
 
 
   let showSettings = $state(false);
+  // Громкость друзей для меня (0..2) и открытая карточка друга
+  let volumes: Record<string, number> = $state({});
+  let card: Peer | null = $state(null);
+  async function setVolume(id: string, v: number) {
+    volumes[id] = v;
+    if (inTauri) await invoke("set_volume", { id, volume: v });
+  }
   let settingsTab: "bg" | "style" | "audio" = $state("bg");
   function openSettings(tab: "bg" | "style" | "audio") {
     settingsTab = tab;
@@ -79,8 +86,12 @@
           { id: "z", nick: "Жека", admin: false, online: true, me: false },
           { id: "d", nick: "Дамир", admin: false, online: false, me: false },
         ];
+        peers = [
+          { id: "z", nick: "Жека", speaking: true, ping_ms: 14, relay: false },
+          { id: "d", nick: "Дамир", speaking: false, ping_ms: 41, relay: true },
+        ];
         loaded = true;
-        showAccess = true;
+        showAccess = new URLSearchParams(location.search).get("panel") !== "none";
       }
       return;
     }
@@ -101,8 +112,9 @@
     listen<Req[]>("requests", (e) => (requests = e.payload)).then((f) => offs.push(f));
     listen<Member[]>("members", (e) => (members = e.payload)).then((f) => offs.push(f));
 
-    invoke<StateV & { open_mic: boolean; input: string | null; output: string | null }>("get_me")
+    invoke<StateV & { open_mic: boolean; volumes: Record<string, number> }>("get_me")
       .then((m) => {
+        volumes = m.volumes ?? {};
         me = { id: m.id, nick: m.nick, member: m.member, admin: m.admin, join: m.join };
         openMic = m.open_mic;
         loaded = true;
@@ -225,18 +237,18 @@
             {/if}
           </div>
           {#each peers as p (p.id)}
-            <div class="member" class:speaking={p.speaking}>
+            <button class="member as-btn" class:speaking={p.speaking} onclick={() => (card = p)} title="Громкость и связь">
               <div class="ava" style:background={colorFor(p.id)}>{(p.nick || "?")[0]}</div>
               <div class="m-text">
                 <div class="m-name">{p.nick}</div>
                 <div class="m-status">
-                  {p.speaking ? "Говорит" : "В голосе"}{#if p.ping_ms != null} · {p.ping_ms} мс{/if}
+                  {p.speaking ? "Говорит" : "В голосе"}{#if p.ping_ms != null} · {p.ping_ms} мс{/if}{#if (volumes[p.id] ?? 1) === 0} · заглушён{:else if (volumes[p.id] ?? 1) !== 1} · {Math.round((volumes[p.id] ?? 1) * 100)}%{/if}
                 </div>
               </div>
               {#if p.speaking}
                 <div role="img" aria-label="Говорит" class="eq"><span style="height:6px"></span><span style="height:14px"></span><span style="height:9px"></span></div>
               {/if}
-            </div>
+            </button>
           {/each}
           <button class="invite" onclick={openInvite}>
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
@@ -332,6 +344,31 @@
 
   {#if showAccess && me.admin}
     <AccessPanel {requests} {members} onClose={() => (showAccess = false)} onError={say} />
+  {/if}
+
+  {#if card}
+    {@const live = peers.find((x) => x.id === card?.id) ?? card}
+    {@const vol = volumes[live.id] ?? 1}
+    <div class="modal-bg" role="presentation" onclick={(e) => e.target === e.currentTarget && (card = null)}>
+      <div class="modal glass">
+        <div class="card-head">
+          <div class="ava big" style:background={colorFor(live.id)}>{live.nick[0]}</div>
+          <div>
+            <h2>{live.nick}</h2>
+            <div class="m-status">
+              {#if live.ping_ms != null}Пинг {live.ping_ms} мс · {live.relay ? "через релей" : "напрямую"}{:else}Связь устанавливается{/if}
+            </div>
+          </div>
+        </div>
+        <div class="range-head"><label for="vol">Громкость для меня</label><span>{Math.round(vol * 100)}%</span></div>
+        <input id="vol" type="range" min="0" max="200" step="5" value={Math.round(vol * 100)} oninput={(e) => setVolume(live.id, +e.currentTarget.value / 100)} />
+        <div class="card-btns">
+          <button class="primary" onclick={() => setVolume(live.id, vol === 0 ? 1 : 0)}>{vol === 0 ? "Включить звук" : "Заглушить"}</button>
+          {#if vol !== 1 && vol !== 0}<button class="primary soft" onclick={() => setVolume(live.id, 1)}>Сбросить до 100%</button>{/if}
+        </div>
+        <p>Это меняет громкость только у тебя, {live.nick} ничего не заметит.</p>
+      </div>
+    </div>
   {/if}
 
   {#if showSettings}
@@ -605,6 +642,53 @@
   .me-sub {
     font-size: 11px;
     color: var(--muted);
+  }
+  .as-btn {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    font: inherit;
+  }
+  .as-btn:hover {
+    background: var(--row-active);
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 6px;
+  }
+  .ava.big {
+    width: 52px;
+    height: 52px;
+    font-size: 20px;
+  }
+  .range-head {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 10px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .range-head span {
+    color: var(--muted);
+  }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+  }
+  .card-btns {
+    display: flex;
+    gap: 8px;
+  }
+  .card-btns .primary {
+    flex: 1;
+  }
+  .primary.soft {
+    background: var(--panel);
+    color: var(--text);
   }
   .hang {
     background: var(--danger);

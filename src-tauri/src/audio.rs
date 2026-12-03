@@ -7,9 +7,9 @@
 //! отдельный поток `tuman-audio`, а команды ему идут через канал.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -34,6 +34,56 @@ const JITTER_MAX: usize = 6;
 const SPEAKING_HOLD: Duration = Duration::from_millis(300);
 
 type VoiceSink = Arc<dyn Fn(Bytes) + Send + Sync>;
+
+/// Шумодав: 0 выкл, 1 слабый, 2 средний, 3 сильный.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Noise {
+    Off,
+    Low,
+    #[default]
+    Mid,
+    High,
+}
+
+impl Noise {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Noise::Off,
+            1 => Noise::Low,
+            3 => Noise::High,
+            _ => Noise::Mid,
+        }
+    }
+    /// Насколько сильно подмешивать очищенный звук (0 = как есть, 1 = только очищенный).
+    fn strength(self) -> f32 {
+        match self {
+            Noise::Off => 0.0,
+            Noise::Low => 0.6,
+            Noise::Mid => 0.85,
+            Noise::High => 1.0,
+        }
+    }
+    /// Порог «это голос» для режима «По голосу».
+    fn vad_threshold(self) -> f32 {
+        match self {
+            Noise::Off | Noise::Low => 0.5,
+            Noise::Mid => 0.7,
+            Noise::High => 0.85,
+        }
+    }
+}
+
+/// «Проверить себя»: 3 секунды записи, потом проигрывание себе.
+const TEST_SAMPLES: usize = RATE as usize * 3;
+enum MicTest {
+    Idle,
+    Recording(Vec<f32>),
+    Playing(VecDeque<f32>),
+}
+
+/// После того как голос стих, микрофон держится ещё 300 мс, чтобы не обрубать концы слов.
+const VAD_HANG_FRAMES: u32 = 15;
 
 /// Звук одного друга.
 struct PeerAudio {
@@ -112,15 +162,121 @@ struct Shared {
     muted: AtomicBool,
     deafened: AtomicBool,
     transmitting: AtomicBool,
+    noise: AtomicU8,
+    test: Mutex<MicTest>,
+    volumes: Mutex<HashMap<[u8; 32], f32>>,
     peers: Mutex<HashMap<[u8; 32], PeerAudio>>,
     sink: OnceLock<VoiceSink>,
 }
 
 impl Shared {
-    fn wants_transmit(&self) -> bool {
-        !self.muted.load(Ordering::Relaxed)
-            && !self.deafened.load(Ordering::Relaxed)
-            && (self.open_mic.load(Ordering::Relaxed) || self.ptt.load(Ordering::Relaxed))
+    fn testing(&self) -> bool {
+        matches!(*self.test.lock().unwrap(), MicTest::Recording(_))
+    }
+}
+
+/// Обработка микрофона по кадрам 20 мс: шумодав → решение «передавать или нет» → Opus.
+/// Отдельно от cpal, чтобы проверять тестами без настоящего микрофона.
+pub struct MicChain {
+    denoise: Box<nnnoiseless::DenoiseState<'static>>,
+    enc: opus::Encoder,
+    seq: u32,
+    hang: u32,
+    packet: [u8; 1500],
+    half_in: [f32; nnnoiseless::FRAME_SIZE],
+    half_out: [f32; nnnoiseless::FRAME_SIZE],
+}
+
+impl MicChain {
+    pub fn new() -> Result<Self> {
+        let mut enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
+        enc.set_bitrate(opus::Bitrate::Bits(32_000))?;
+        enc.set_inband_fec(true)?;
+        enc.set_packet_loss_perc(5)?;
+        Ok(Self {
+            denoise: nnnoiseless::DenoiseState::new(),
+            enc,
+            seq: 0,
+            hang: 0,
+            packet: [0; 1500],
+            half_in: [0.0; nnnoiseless::FRAME_SIZE],
+            half_out: [0.0; nnnoiseless::FRAME_SIZE],
+        })
+    }
+
+    /// Обработать 20 мс. Вернёт голосовой пакет, если сейчас нужно передавать.
+    fn process(&mut self, sh: &Shared, frame: &mut [f32]) -> Option<Bytes> {
+        let voice_mode = sh.open_mic.load(Ordering::Relaxed);
+        let silent = sh.muted.load(Ordering::Relaxed) || sh.deafened.load(Ordering::Relaxed);
+        let testing = sh.testing();
+        let ptt = sh.ptt.load(Ordering::Relaxed);
+        let noise = Noise::from_u8(sh.noise.load(Ordering::Relaxed));
+
+        // Ничего не нужно: не тратим процессор на шумодав.
+        if !testing && (silent || (!voice_mode && !ptt)) {
+            self.hang = 0;
+            sh.transmitting.store(false, Ordering::Relaxed);
+            return None;
+        }
+
+        let mut vad = 0f32;
+        if noise != Noise::Off || voice_mode {
+            let k = noise.strength();
+            for half in frame.chunks_mut(nnnoiseless::FRAME_SIZE) {
+                for (d, s) in self.half_in.iter_mut().zip(half.iter()) {
+                    *d = s * 32767.0;
+                }
+                vad = vad.max(self.denoise.process_frame(&mut self.half_out, &self.half_in));
+                if k > 0.0 {
+                    for (s, d) in half.iter_mut().zip(self.half_out.iter()) {
+                        *s = *s * (1.0 - k) + (d / 32767.0) * k;
+                    }
+                }
+            }
+        }
+
+        let gate = if voice_mode {
+            if vad >= noise.vad_threshold() {
+                self.hang = VAD_HANG_FRAMES;
+            }
+            if self.hang > 0 {
+                self.hang -= 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            ptt
+        };
+
+        if testing {
+            let mut t = sh.test.lock().unwrap();
+            if let MicTest::Recording(buf) = &mut *t {
+                // В режиме «По голосу» в проверку попадает только то, что ушло бы друзьям.
+                if voice_mode && !gate {
+                    buf.extend(std::iter::repeat_n(0.0, frame.len()));
+                } else {
+                    buf.extend_from_slice(frame);
+                }
+                if buf.len() >= TEST_SAMPLES {
+                    let rec = std::mem::take(buf);
+                    *t = MicTest::Playing(rec.into());
+                }
+            }
+            // Во время проверки друзьям ничего не уходит.
+            sh.transmitting.store(false, Ordering::Relaxed);
+            return None;
+        }
+
+        let tx = !silent && gate;
+        sh.transmitting.store(tx, Ordering::Relaxed);
+        if !tx {
+            return None;
+        }
+        self.packet[..4].copy_from_slice(&self.seq.to_be_bytes());
+        let n = self.enc.encode_float(frame, &mut self.packet[4..]).ok()?;
+        self.seq = self.seq.wrapping_add(1);
+        Some(Bytes::copy_from_slice(&self.packet[..4 + n]))
     }
 }
 
@@ -151,6 +307,9 @@ impl Audio {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             transmitting: AtomicBool::new(false),
+            noise: AtomicU8::new(2),
+            test: Mutex::new(MicTest::Idle),
+            volumes: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             sink: OnceLock::new(),
         });
@@ -191,12 +350,36 @@ impl Audio {
     pub fn set_deafened(&self, on: bool) {
         self.shared.deafened.store(on, Ordering::Relaxed);
     }
+    pub fn set_noise(&self, n: Noise) {
+        self.shared.noise.store(n as u8, Ordering::Relaxed);
+    }
+    /// «Проверить себя»: запись 3 сек, потом проигрывание. Повторный вызов начинает заново.
+    pub fn start_mic_test(&self) {
+        *self.shared.test.lock().unwrap() = MicTest::Recording(Vec::with_capacity(TEST_SAMPLES));
+    }
+    /// "" | "recording" | "playing"
+    pub fn mic_test_state(&self) -> &'static str {
+        match *self.shared.test.lock().unwrap() {
+            MicTest::Idle => "",
+            MicTest::Recording(_) => "recording",
+            MicTest::Playing(_) => "playing",
+        }
+    }
+    /// Громкость друга для меня: 0.0..=2.0 (0..200%).
+    pub fn set_volume(&self, id: [u8; 32], v: f32) {
+        let v = v.clamp(0.0, 2.0);
+        self.shared.volumes.lock().unwrap().insert(id, v);
+        if let Some(p) = self.shared.peers.lock().unwrap().get_mut(&id) {
+            p.volume = v;
+        }
+    }
     pub fn is_transmitting(&self) -> bool {
         self.shared.transmitting.load(Ordering::Relaxed)
     }
 
     pub fn add_peer(&self, id: [u8; 32]) {
-        if let Ok(p) = PeerAudio::new() {
+        if let Ok(mut p) = PeerAudio::new() {
+            p.volume = self.shared.volumes.lock().unwrap().get(&id).copied().unwrap_or(1.0);
             self.shared.peers.lock().unwrap().insert(id, p);
         }
     }
@@ -320,37 +503,28 @@ where
     let mut resampler = Resampler::new(cfg.sample_rate, RATE);
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
     let mut pcm: Vec<f32> = Vec::with_capacity(FRAME * 4);
-    let mut enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
-    enc.set_bitrate(opus::Bitrate::Bits(32_000))?;
-    enc.set_inband_fec(true)?;
-    enc.set_packet_loss_perc(5)?;
-    let mut seq: u32 = 0;
-    let mut packet = [0u8; 1500];
+    let mut chain = MicChain::new()?;
 
     let stream = dev.build_input_stream::<T, _, _>(
         cfg,
         move |data: &[T], _| {
-            let tx = shared.wants_transmit();
-            shared.transmitting.store(tx, Ordering::Relaxed);
-            if !tx {
-                pcm.clear();
-                return;
-            }
             mono.clear();
             for frame in data.chunks(ch) {
                 let sum: f32 = frame.iter().map(|s| f32::from_sample(*s)).sum();
                 mono.push(sum / ch as f32);
             }
             resampler.process(&mono, &mut pcm);
-            let Some(sink) = shared.sink.get() else { return };
-            while pcm.len() >= FRAME {
-                packet[..4].copy_from_slice(&seq.to_be_bytes());
-                if let Ok(n) = enc.encode_float(&pcm[..FRAME], &mut packet[4..]) {
-                    sink(Bytes::copy_from_slice(&packet[..4 + n]));
-                    seq = seq.wrapping_add(1);
+            let mut off = 0;
+            while pcm.len() - off >= FRAME {
+                let frame = &mut pcm[off..off + FRAME];
+                if let Some(pkt) = chain.process(&shared, frame) {
+                    if let Some(sink) = shared.sink.get() {
+                        sink(pkt);
+                    }
                 }
-                pcm.drain(..FRAME);
+                off += FRAME;
             }
+            pcm.drain(..off);
         },
         |e| eprintln!("[audio] ошибка микрофона: {e}"),
         None,
@@ -394,6 +568,19 @@ where
                             for (m, s) in mix.iter_mut().zip(one.iter()) {
                                 *m += s * p.volume;
                             }
+                        }
+                    }
+                }
+                if let Ok(mut t) = shared.test.lock() {
+                    if let MicTest::Playing(q) = &mut *t {
+                        for m in mix.iter_mut() {
+                            match q.pop_front() {
+                                Some(s) => *m += s,
+                                None => break,
+                            }
+                        }
+                        if q.is_empty() {
+                            *t = MicTest::Idle;
                         }
                     }
                 }
@@ -459,6 +646,92 @@ mod tests {
         // Запоздавший пакет 3 уже не нужен.
         p.push(3, frames[3].clone());
         assert!(!p.pull(&mut out), "старое не играем, ждём новую порцию");
+    }
+
+    fn shared() -> Arc<Shared> {
+        let a = Audio::new();
+        a.shared.clone()
+    }
+
+    /// Гул вентилятора или кулера: шум без высоких частот.
+    fn white_noise(seed: &mut u32, out: &mut [f32]) {
+        let mut lp = 0f32;
+        for s in out.iter_mut() {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let w = (*seed >> 9) as f32 / (1 << 23) as f32 - 0.5;
+            lp = lp * 0.97 + w * 0.03;
+            *s = lp * 2.0;
+        }
+    }
+
+    #[test]
+    fn mic_ptt_mute_and_voice_gate() {
+        let sh = shared();
+        let mut chain = MicChain::new().unwrap();
+        let mut seed = 1;
+        let mut frame = [0f32; FRAME];
+        let mut count = |sh: &Shared, chain: &mut MicChain, n: usize| {
+            (0..n)
+                .filter(|_| {
+                    white_noise(&mut seed, &mut frame);
+                    chain.process(sh, &mut frame).is_some()
+                })
+                .count()
+        };
+        // PTT не зажат: тишина, процессор не тратится.
+        assert_eq!(count(&sh, &mut chain, 20), 0);
+        // Зажат: каждый кадр уходит.
+        sh.ptt.store(true, Ordering::Relaxed);
+        assert_eq!(count(&sh, &mut chain, 20), 20);
+        // Микрофон выключен: ничего, даже с зажатым V.
+        sh.muted.store(true, Ordering::Relaxed);
+        assert_eq!(count(&sh, &mut chain, 20), 0);
+        sh.muted.store(false, Ordering::Relaxed);
+        sh.ptt.store(false, Ordering::Relaxed);
+        // «По голосу» с сильным шумодавом: ровный шум вентилятора голосом не считается.
+        sh.open_mic.store(true, Ordering::Relaxed);
+        sh.noise.store(Noise::High as u8, Ordering::Relaxed);
+        let sent = count(&sh, &mut chain, 100);
+        assert!(sent < 10, "шум не должен включать микрофон, ушло {sent} кадров из 100");
+    }
+
+    #[test]
+    fn denoise_reduces_noise_energy() {
+        let sh = shared();
+        sh.ptt.store(true, Ordering::Relaxed);
+        let energy = |level: Noise| {
+            sh.noise.store(level as u8, Ordering::Relaxed);
+            let mut chain = MicChain::new().unwrap();
+            let mut seed = 7;
+            let mut frame = [0f32; FRAME];
+            let mut e = 0.0;
+            for i in 0..100 {
+                white_noise(&mut seed, &mut frame);
+                chain.process(&sh, &mut frame);
+                if i >= 50 {
+                    e += frame.iter().map(|x| x * x).sum::<f32>();
+                }
+            }
+            e
+        };
+        let off = energy(Noise::Off);
+        let high = energy(Noise::High);
+        println!("шум без шумодава {off:.2}, с сильным {high:.2}");
+        assert!(high < off * 0.1, "сильный шумодав должен убрать гул минимум в 10 раз");
+    }
+
+    #[test]
+    fn mic_test_records_then_plays() {
+        let sh = shared();
+        let a = Audio { shared: sh.clone(), cmd: Mutex::new(mpsc::channel().0) };
+        let mut chain = MicChain::new().unwrap();
+        a.start_mic_test();
+        assert_eq!(a.mic_test_state(), "recording");
+        let mut frame = [0.1f32; FRAME];
+        for _ in 0..(TEST_SAMPLES / FRAME) {
+            assert!(chain.process(&sh, &mut frame).is_none(), "во время проверки друзьям ничего не уходит");
+        }
+        assert_eq!(a.mic_test_state(), "playing");
     }
 
     #[test]
