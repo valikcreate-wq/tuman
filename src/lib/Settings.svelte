@@ -86,6 +86,12 @@
   let outputDev = $state("");
   let nickDraft = $state("");
   let noise = $state("mid");
+  let gameMode = $state(true);
+  let unloadIdle = $state(true);
+  let playing: { name: string } | null = $state(null);
+  async function saveGame() {
+    if (inTauri) await invoke("set_game_settings", { gameMode, unloadIdle });
+  }
   let testState = $state("");
 
   async function setNoise(level: string) {
@@ -108,6 +114,10 @@
     inputDev = me.input ?? "";
     outputDev = me.output ?? "";
     noise = me.noise;
+    const g = await invoke<{ game_mode: boolean; unload_idle: boolean; playing: { name: string } | null }>("get_game_settings");
+    gameMode = g.game_mode;
+    unloadIdle = g.unload_idle;
+    playing = g.playing;
   });
 
   async function applyDevices() {
@@ -298,6 +308,14 @@
           </button>
         </div>
         <div class="hint">Запишет 3 секунды и проиграет так, как тебя слышат друзья. Друзьям в это время ничего не уходит.</div>
+
+        <div class="label">Игры</div>
+        <label class="check"><input type="checkbox" bind:checked={gameMode} onchange={saveGame} /> Игровой режим: в игре окно Тумана закрывается целиком</label>
+        <label class="check"><input type="checkbox" bind:checked={unloadIdle} onchange={saveGame} /> Выгружать окно, если оно минуту без внимания</label>
+        <div class="hint">
+          Голос, клавиша V и трей работают всегда. Окно вернётся по клику на значок в трее или само после игры.
+          {playing ? `Сейчас: ${playing.name}.` : ""}
+        </div>
       {/if}
     </div>
 

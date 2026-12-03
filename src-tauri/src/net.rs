@@ -31,6 +31,7 @@ use crate::{
     audio::Audio,
     auth::{self, Cert, Invites, Revocation, Roster, SignedCert, SignedRevocation},
     chat::{self, Attachment, Group, Msg, SignedGroup, SignedMsg, Store, GENERAL},
+    game::Playing,
 };
 
 const ALPN: &[u8] = b"tuman/1";
@@ -53,7 +54,11 @@ enum Ctrl {
     SyncData { msgs: Vec<SignedMsg>, groups: Vec<SignedGroup> },
     Group { g: SignedGroup },
     /// В голосе какой группы я сейчас (None = не в голосе)
-    Presence { voice: Option<String> },
+    Presence {
+        voice: Option<String>,
+        #[serde(default)]
+        game: Option<Playing>,
+    },
 }
 
 /// Куда сеть сообщает о событиях (в приложении это окно, в тесте просто список).
@@ -67,6 +72,7 @@ pub struct PeerView {
     pub ping_ms: Option<u32>,
     pub relay: bool,
     pub voice: Option<String>,
+    pub game: Option<Playing>,
 }
 
 #[derive(Serialize, Clone)]
@@ -121,6 +127,7 @@ struct Peer {
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Ctrl>,
     voice: Option<String>,
+    game: Option<Playing>,
 }
 
 struct Request {
@@ -147,6 +154,7 @@ pub struct Net {
     redial: Notify,
     store: Store,
     my_voice: RwLock<Option<String>>,
+    playing: RwLock<Option<Playing>>,
     audio: Arc<Audio>,
     events: EventSink,
 }
@@ -195,6 +203,7 @@ impl Net {
         let net = Arc::new(Self {
             store,
             my_voice: RwLock::new(None),
+            playing: RwLock::new(None),
             endpoint,
             admin_key: RwLock::new(auth::load_admin_key(&dir, &admin_pub)),
             roster: RwLock::new(Roster::load(&dir, &admin_pub)),
@@ -762,10 +771,27 @@ impl Net {
         }
         *self.my_voice.write().unwrap() = gid.clone();
         self.audio.set_in_voice(gid.is_some());
-        for p in self.peers.read().unwrap().values() {
-            let _ = p.ctrl.send(Ctrl::Presence { voice: gid.clone() });
-        }
+        self.send_presence();
         Ok(())
+    }
+
+    fn presence(&self) -> Ctrl {
+        Ctrl::Presence { voice: self.voice_group(), game: self.playing.read().unwrap().clone() }
+    }
+    fn send_presence(&self) {
+        let p = self.presence();
+        for peer in self.peers.read().unwrap().values() {
+            let _ = peer.ctrl.send(p.clone());
+        }
+    }
+
+    /// Автостатус: во что я сейчас играю (или ничего). Рассылается всем.
+    pub fn set_playing(&self, game: Option<Playing>) {
+        *self.playing.write().unwrap() = game;
+        self.send_presence();
+    }
+    pub fn playing(&self) -> Option<Playing> {
+        self.playing.read().unwrap().clone()
     }
 
     fn same_voice(&self, p: &Peer) -> bool {
@@ -796,6 +822,7 @@ impl Net {
                     ping_ms: sel.as_ref().map(|x| x.rtt().as_millis() as u32),
                     relay: sel.map(|x| x.is_relay()).unwrap_or(true),
                     voice: p.voice.clone(),
+                    game: p.game.clone(),
                 }
             })
             .collect();
@@ -1001,12 +1028,12 @@ impl Net {
                 }
                 old.conn.close(0u32.into(), b"duplicate");
             }
-            peers.insert(id, Peer { nick: nick.clone(), conn: conn.clone(), ctrl: tx.clone(), voice: None });
+            peers.insert(id, Peer { nick: nick.clone(), conn: conn.clone(), ctrl: tx.clone(), voice: None, game: None });
         }
         self.audio.add_peer(*id.as_bytes());
         let roster = self.roster.read().unwrap().clone();
         let _ = tx.send(Ctrl::Roster { roster });
-        let _ = tx.send(Ctrl::Presence { voice: self.voice_group() });
+        let _ = tx.send(self.presence());
         let _ = tx.send(Ctrl::Sync { have: self.store.have() });
         self.emit("members", self.members());
 
@@ -1054,9 +1081,10 @@ impl Net {
                         self.emit("groups", self.groups());
                     }
                 }
-                Ok(Ctrl::Presence { voice }) => {
+                Ok(Ctrl::Presence { voice, game }) => {
                     if let Some(p) = self.peers.write().unwrap().get_mut(&id) {
                         p.voice = voice.filter(|v| v.len() <= 64);
+                        p.game = game.filter(|g| g.name.chars().count() <= 40);
                     }
                 }
                 Ok(_) => {}

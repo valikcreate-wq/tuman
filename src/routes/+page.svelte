@@ -9,7 +9,13 @@
   import Splash from "$lib/Splash.svelte";
   import Updater from "$lib/Updater.svelte";
 
-  type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean; voice: string | null };
+  type Playing = { name: string; since: number };
+  type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean; voice: string | null; game?: Playing | null };
+  function gameText(g: Playing | null | undefined) {
+    if (!g) return "";
+    const min = Math.max(0, Math.round((Date.now() - g.since) / 60000));
+    return `В игре · ${g.name} · ${min < 60 ? min + " мин" : Math.floor(min / 60) + " ч " + (min % 60) + " мин"}`;
+  }
   type Chat = { id: string; group: string; from: string; nick: string; text: string; ts: number; mine: boolean };
   type Group = { id: string; name: string; members: string[] };
   type Devices = { inputs: string[]; outputs: string[] };
@@ -178,6 +184,10 @@
       return;
     }
     const offs: Array<() => void> = [];
+    // Окно пересоздано после игры: заставку не показываем.
+    invoke<boolean>("first_window").then((first) => {
+      if (!first) showSplash = false;
+    });
     listen<[Peer[], boolean]>("peers", (e) => {
       peers = e.payload[0];
       meSpeaking = e.payload[1];
@@ -355,7 +365,7 @@
               <div class="m-text">
                 <div class="m-name">{p.nick}</div>
                 <div class="m-status">
-                  {p.speaking ? "Говорит" : "В голосе"}{#if p.ping_ms != null} · {p.ping_ms} мс{/if}{#if (volumes[p.id] ?? 1) === 0} · заглушён{:else if (volumes[p.id] ?? 1) !== 1} · {Math.round((volumes[p.id] ?? 1) * 100)}%{/if}
+                  {p.speaking ? "Говорит" : p.game ? gameText(p.game) : "В голосе"}{#if p.ping_ms != null && !p.game} · {p.ping_ms} мс{/if}{#if (volumes[p.id] ?? 1) === 0} · заглушён{:else if (volumes[p.id] ?? 1) !== 1} · {Math.round((volumes[p.id] ?? 1) * 100)}%{/if}
                 </div>
               </div>
               {#if p.speaking}
@@ -368,7 +378,7 @@
               <div class="ava" style:background={colorFor(p.id)}>{(p.nick || "?")[0]}</div>
               <div class="m-text">
                 <div class="m-name">{p.nick}</div>
-                <div class="m-status">{p.voice ? `В голосе «${groups.find((g) => g.id === p.voice)?.name ?? "другой группы"}»` : "В сети, не в голосе"}</div>
+                <div class="m-status">{p.game ? gameText(p.game) : p.voice ? `В голосе «${groups.find((g) => g.id === p.voice)?.name ?? "другой группы"}»` : "В сети, не в голосе"}</div>
               </div>
             </button>
           {/each}

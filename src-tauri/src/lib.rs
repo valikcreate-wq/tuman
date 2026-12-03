@@ -2,10 +2,18 @@ mod admin_pub;
 pub mod audio;
 pub mod auth;
 pub mod chat;
+pub mod game;
 pub mod net;
 mod ptt;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
 
 use audio::Audio;
 use net::{ChatView, GroupView, MemberView, Net, RequestView, StateView};
@@ -13,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent,
 };
 use tokio::sync::OnceCell;
 
@@ -32,6 +40,19 @@ struct Settings {
     /// В голосе какой группы быть при запуске. По умолчанию «Общий».
     #[serde(default = "default_voice")]
     voice: Option<String>,
+    /// Игровой режим: в игре окно закрывается целиком
+    #[serde(default = "yes")]
+    game_mode: bool,
+    /// Выгружать окно, если оно 60 сек без внимания
+    #[serde(default = "yes")]
+    unload_idle: bool,
+    /// Свои игры: имя процесса → название
+    #[serde(default)]
+    games_extra: Vec<(String, String)>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_voice() -> Option<String> {
@@ -39,6 +60,11 @@ fn default_voice() -> Option<String> {
 }
 
 struct Core {
+    /// Окно без фокуса (или спрятано) с этого момента
+    unfocused_since: Mutex<Option<Instant>>,
+    /// Окно закрыто из-за игры: вернуть, когда игра закончится
+    closed_for_game: AtomicBool,
+    first_window: AtomicBool,
     data_dir: PathBuf,
     audio: Arc<Audio>,
     net: OnceCell<Arc<Net>>,
@@ -279,6 +305,36 @@ fn read_theme_file(path: String) -> Result<String, String> {
     std::fs::read_to_string(p).map_err(|_| "не удалось прочитать файл темы".to_string())
 }
 
+/// Первое окно за запуск показывает заставку, пересозданные (после игры) нет.
+#[tauri::command]
+fn first_window(core: State<'_, Arc<Core>>) -> bool {
+    core.first_window.swap(false, Ordering::Relaxed)
+}
+
+#[derive(Serialize)]
+struct GameSettings {
+    game_mode: bool,
+    unload_idle: bool,
+    playing: Option<game::Playing>,
+}
+
+#[tauri::command]
+async fn get_game_settings(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<GameSettings, String> {
+    let playing = core.net(&app).await?.playing();
+    let s = core.settings.lock().unwrap();
+    Ok(GameSettings { game_mode: s.game_mode, unload_idle: s.unload_idle, playing })
+}
+
+#[tauri::command]
+fn set_game_settings(core: State<'_, Arc<Core>>, game_mode: bool, unload_idle: bool) {
+    {
+        let mut s = core.settings.lock().unwrap();
+        s.game_mode = game_mode;
+        s.unload_idle = unload_idle;
+    }
+    core.save();
+}
+
 #[tauri::command]
 fn set_noise(core: State<'_, Arc<Core>>, level: audio::Noise) {
     core.audio.set_noise(level);
@@ -307,13 +363,74 @@ fn set_volume(core: State<'_, Arc<Core>>, id: String, volume: f32) -> Result<(),
     Ok(())
 }
 
-/// Показать главное окно (из трея).
+/// Показать главное окно (из трея). Если его выгрузили, создать заново (меньше секунды).
 fn show_main(app: &AppHandle) {
+    if let Some(core) = app.try_state::<Arc<Core>>() {
+        core.closed_for_game.store(false, Ordering::Relaxed);
+        *core.unfocused_since.lock().unwrap() = None;
+    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        return;
     }
+    let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main").cloned() else { return };
+    match WebviewWindowBuilder::from_config(app, &cfg).and_then(|b| b.build()) {
+        Ok(w) => {
+            let _ = w.set_focus();
+            eprintln!("[окно] создано заново");
+        }
+        Err(e) => eprintln!("[окно] не удалось создать: {e}"),
+    }
+}
+
+/// Выгрузить окно целиком: остаются ядро со звуком и трей. Так в игре почти не тратится память.
+fn unload_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.destroy();
+        eprintln!("[окно] выгружено, работают ядро и трей");
+    }
+}
+
+/// Раз в 2 сек: игра, полный экран, долгое отсутствие внимания.
+fn start_game_watch(app: AppHandle, core: Arc<Core>, extra: Vec<(String, String)>) {
+    std::thread::Builder::new()
+        .name("tuman-game".into())
+        .spawn(move || {
+            let mut det = game::Detector::new(extra);
+            let mut last_game: Option<String> = None;
+            loop {
+                std::thread::sleep(game::POLL);
+                let snap = det.snapshot();
+
+                // Автостатус для друзей.
+                if snap.game != last_game {
+                    last_game = snap.game.clone();
+                    let playing = snap.game.clone().map(|name| game::Playing { name, since: net::now_ms() });
+                    if let Some(n) = core.net.get() {
+                        n.set_playing(playing);
+                    }
+                }
+
+                let (game_mode, unload_idle) = {
+                    let s = core.settings.lock().unwrap();
+                    (s.game_mode, s.unload_idle)
+                };
+                let has_window = app.get_webview_window("main").is_some();
+                let unfocused = *core.unfocused_since.lock().unwrap();
+                if has_window && game::should_unload(&snap, unfocused, game_mode, unload_idle) {
+                    core.closed_for_game.store(game_mode && snap.in_game(), Ordering::Relaxed);
+                    let a = app.clone();
+                    let _ = app.run_on_main_thread(move || unload_main(&a));
+                } else if !has_window && !snap.in_game() && core.closed_for_game.swap(false, Ordering::Relaxed) {
+                    // Игра закончилась: вернуть окно, как было.
+                    let a = app.clone();
+                    let _ = app.run_on_main_thread(move || show_main(&a));
+                }
+            }
+        })
+        .expect("не удалось запустить поток игрового режима");
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -369,6 +486,9 @@ pub fn run() {
                 }
             }
             let core = Arc::new(Core {
+                unfocused_since: Mutex::new(None),
+                closed_for_game: AtomicBool::new(false),
+                first_window: AtomicBool::new(true),
                 data_dir: dir,
                 audio: audio.clone(),
                 net: OnceCell::new(),
@@ -384,24 +504,40 @@ pub fn run() {
                 }
             });
             let h = handle.clone();
+            let c = core.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = core.net(&h).await {
+                if let Err(e) = c.net(&h).await {
                     eprintln!("[net] старт: {e}");
                 }
             });
 
             ptt::start(core_audio);
+            start_game_watch(handle.clone(), core.clone(), settings.games_extra.clone());
 
             setup_tray(&handle)?;
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Крестик прячет окно в трей, приложение продолжает работать.
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
+            if window.label() != "main" {
+                return;
+            }
+            let Some(core) = window.app_handle().try_state::<Arc<Core>>() else { return };
+            match event {
+                // Крестик прячет окно в трей, приложение продолжает работать.
+                WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let _ = window.hide();
+                    *core.unfocused_since.lock().unwrap() = Some(Instant::now());
                 }
+                WindowEvent::Focused(true) => *core.unfocused_since.lock().unwrap() = None,
+                WindowEvent::Focused(false) => {
+                    let mut u = core.unfocused_since.lock().unwrap();
+                    if u.is_none() {
+                        *u = Some(Instant::now());
+                    }
+                }
+                WindowEvent::Destroyed => *core.unfocused_since.lock().unwrap() = None,
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -417,6 +553,9 @@ pub fn run() {
             revoke,
             write_theme_file,
             set_noise,
+            first_window,
+            get_game_settings,
+            set_game_settings,
             mic_test,
             mic_test_state,
             set_volume,
@@ -431,6 +570,12 @@ pub fn run() {
             set_devices,
             set_voice
         ])
-        .run(tauri::generate_context!())
-        .expect("не удалось запустить Туман");
+        .build(tauri::generate_context!())
+        .expect("не удалось запустить Туман")
+        .run(|_app, event| {
+            // Окно выгружено, но Туман должен жить в трее: не выходим, пока не нажали «Выйти».
+            if let RunEvent::ExitRequested { api, code: None, .. } = event {
+                api.prevent_exit();
+            }
+        });
 }
