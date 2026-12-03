@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Туман: заявки на вход</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+button{font-family:inherit;cursor:pointer}
+.bg2{background-image:url(/_blob/40bfdf6ba275efc45a20a9ce005abef3)}
+</style>
+</helmet>
+<div style="position: relative; width: 100%; height: 780px; overflow: hidden; font-family: Manrope, system-ui, sans-serif; color: #F1F2EE; background: #11171b">
+  <div aria-hidden="true" class="bg2" style="position: absolute; inset: 0; background-size: cover; background-position: center"></div>
+  <div aria-hidden="true" style="position: absolute; inset: 0; background: rgba(6,9,11,.35)"></div>
+
+  <div style="position: relative; height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box">
+    <div style="width: 100%; max-width: 720px; max-height: 100%; overflow: auto; border-radius: 24px; background: rgba(14,19,23,.66); backdrop-filter: blur(28px) saturate(1.3); border: 1px solid rgba(255,255,255,.12); padding: 30px 32px; box-sizing: border-box; display: flex; flex-direction: column; gap: 22px">
+      <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 16px">
+        <div>
+          <div style="display: flex; align-items: center; gap: 8px; font-size: 11px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: #B4BDBD">
+            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#E9A35B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+            Видишь только ты
+          </div>
+          <h1 style="margin: 6px 0 0; font-size: 28px; font-weight: 800; letter-spacing: -.02em">Заявки на вход</h1>
+          <div style="margin-top: 6px; font-size: 13px; color: #B4BDBD">Без твоего «Принять» никто не попадёт ни в одну группу</div>
+        </div>
+        <a href="Main.dc.html" aria-label="Назад" style="width: 44px; height: 44px; flex-shrink: 0; border-radius: 12px; background: rgba(255,255,255,.08); color: #F1F2EE; display: flex; align-items: center; justify-content: center"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" stroke="currentColor" stroke-width="1.5"></path></svg></a>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 10px">
+        <div style="font-size: 13px; font-weight: 700">Ждут ответа · {{pendingCount}}</div>
+        <sc-if value="{{noPending}}" hint-placeholder-val="{{ false }}">
+          <div style="padding: 18px; border-radius: 16px; background: rgba(255,255,255,.05); font-size: 13px; color: #B4BDBD; text-align: center">Новых заявок нет</div>
+        </sc-if>
+        <sc-for list="{{pending}}" as="r" hint-placeholder-count="2">
+          <div style="display: flex; align-items: center; gap: 14px; padding: 14px; border-radius: 16px; background: rgba(255,255,255,.06); flex-wrap: wrap">
+            <div style="width: 44px; height: 44px; border-radius: 50%; background: {{r.color}}; display: flex; align-items: center; justify-content: center; font-weight: 800; color: #fff">{{r.initial}}</div>
+            <div style="flex: 1 1 220px; min-width: 0">
+              <div style="font-size: 15px; font-weight: 700">{{r.name}}</div>
+              <div style="font-size: 12px; color: #B4BDBD">{{r.note}}</div>
+              <div style="margin-top: 3px; font-size: 11px; color: #8F9A9A; font-family: ui-monospace, Consolas, monospace">ключ {{r.key}} · {{r.time}}</div>
+            </div>
+            <div style="display: flex; gap: 8px">
+              <button onClick="{{r.decline}}" style="height: 40px; padding: 0 14px; border-radius: 12px; border: 0; background: rgba(255,255,255,.08); color: #F1F2EE; font-size: 13px; font-weight: 600">Отклонить</button>
+              <button onClick="{{r.accept}}" style="height: 40px; padding: 0 16px; border-radius: 12px; border: 0; background: #E9A35B; color: #15110b; font-size: 13px; font-weight: 700">Принять</button>
+            </div>
+          </div>
+        </sc-for>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 10px">
+        <div style="display: flex; justify-content: space-between; align-items: center">
+          <div style="font-size: 13px; font-weight: 700">Есть доступ · {{acceptedCount}}</div>
+          <button style="height: 36px; padding: 0 12px; border-radius: 10px; border: 0; background: rgba(255,255,255,.08); color: #F1F2EE; font-size: 12px; font-weight: 600">Создать код приглашения</button>
+        </div>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px">
+          <sc-for list="{{accepted}}" as="a" hint-placeholder-count="5">
+            <div style="display: flex; align-items: center; gap: 8px; padding: 6px 12px 6px 6px; border-radius: 999px; background: rgba(255,255,255,.06)">
+              <span style="width: 26px; height: 26px; border-radius: 50%; background: {{a.color}}; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; color: #fff">{{a.initial}}</span>
+              <span style="font-size: 13px; font-weight: 600">{{a.name}}</span>
+            </div>
+          </sc-for>
+        </div>
+        <div style="font-size: 12px; color: #8F9A9A">Нажми на друга, чтобы забрать доступ. Его ключ перестанет пускать в группы у всех.</div>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":780}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const s = this.state || {};
+    const done = s.done || {};
+    const base = [
+      { id: 'a', name: 'Алихан', note: 'Код от Дамира · «это я, с секции»', key: '7F3A·C91E', time: '5 мин назад', color: '#6F7A7C' },
+      { id: 'n', name: 'Нурик', note: 'Код от Жеки', key: 'B20D·44F7', time: '1 ч назад', color: '#7A6A52' }
+    ];
+    const accepted = [
+      { name: 'Жека', color: '#5E7F73' }, { name: 'Дамир', color: '#6B6FA0' }, { name: 'Арсен', color: '#8A5E7A' }, { name: 'Тимур', color: '#4F7792' }
+    ];
+    base.filter((r) => done[r.id] === 'ok').forEach((r) => accepted.push({ name: r.name, color: r.color }));
+    const pending = base.filter((r) => !done[r.id]).map((r) => ({
+      ...r, initial: r.name[0],
+      accept: () => this.setState({ done: { ...done, [r.id]: 'ok' } }),
+      decline: () => this.setState({ done: { ...done, [r.id]: 'no' } })
+    }));
+    return {
+      pending, noPending: pending.length === 0, pendingCount: pending.length,
+      accepted: accepted.map((a) => ({ ...a, initial: a.name[0] })), acceptedCount: accepted.length
+    };
+  }
+}
+</script>
+</body>
+</html>

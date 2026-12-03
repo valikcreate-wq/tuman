@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Туман: расстановка друзей вокруг тебя</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+button{font-family:inherit;cursor:pointer}
+.bg4{background-image:url(/_blob/7bce213a2c0d64aa4c252678d4c9003e)}
+</style>
+</helmet>
+<div style="position: relative; width: 100%; height: 780px; overflow: hidden; font-family: Manrope, system-ui, sans-serif; color: #F1F2EE; background: #11171b">
+  <div aria-hidden="true" class="bg4" style="position: absolute; inset: 0; background-size: cover; background-position: center"></div>
+  <div aria-hidden="true" style="position: absolute; inset: 0; background: rgba(6,9,11,.5)"></div>
+
+  <div style="position: relative; height: 100%; display: flex; align-items: center; justify-content: center; gap: 32px; padding: 24px; box-sizing: border-box; flex-wrap: wrap">
+    <div style="flex: 0 1 340px; display: flex; flex-direction: column; gap: 14px">
+      <div style="font-size: 11px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: #B4BDBD">Объёмный звук</div>
+      <h1 style="margin: 0; font-size: 34px; font-weight: 800; letter-spacing: -.02em; line-height: 1.1">Расставь друзей вокруг себя</h1>
+      <div style="font-size: 14px; line-height: 1.6; color: #C9D0D0">Нажми на друга, потом на свободное место. Кого поставил слева, того и слышишь слева в наушниках.</div>
+      <div style="padding: 12px 14px; border-radius: 14px; background: rgba(14,19,23,.6); backdrop-filter: blur(20px); font-size: 13px; font-weight: 600">{{hint}}</div>
+      <div style="display: flex; gap: 8px">
+        <button onClick="{{auto}}" style="height: 42px; padding: 0 16px; border-radius: 12px; border: 0; background: rgba(255,255,255,.1); color: #F1F2EE; font-size: 13px; font-weight: 700">Сбросить расстановку</button>
+      </div>
+    </div>
+
+    <div style="position: relative; width: 460px; height: 460px; flex-shrink: 0; border-radius: 50%; background: rgba(14,19,23,.45); backdrop-filter: blur(24px); border: 1px solid rgba(255,255,255,.12)">
+      <div aria-hidden="true" style="position: absolute; inset: 90px; border-radius: 50%; border: 1px dashed rgba(255,255,255,.15)"></div>
+      <div style="position: absolute; left: 50%; top: 8px; transform: translateX(-50%); font-size: 11px; color: #8F9A9A">впереди</div>
+      <div style="position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); font-size: 11px; color: #8F9A9A">сзади</div>
+      <div style="position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 72px; height: 72px; border-radius: 50%; background: #E9A35B; color: #15110b; display: flex; flex-direction: column; align-items: center; justify-content: center; font-weight: 800">
+        <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 14v-2a9 9 0 0 1 18 0v2"></path><rect x="3" y="14" width="5" height="7" rx="2"></rect><rect x="16" y="14" width="5" height="7" rx="2"></rect></svg>
+        <span style="font-size: 12px">Ты</span>
+      </div>
+      <sc-for list="{{slots}}" as="s" hint-placeholder-count="8">
+        <button onClick="{{s.click}}" aria-label="{{s.label}}" style="position: absolute; left: {{s.x}}; top: {{s.y}}; transform: translate(-50%, -50%); width: 64px; height: 64px; border-radius: 50%; border: {{s.border}}; background: {{s.bg}}; box-shadow: {{s.ring}}; color: #fff; font-size: 20px; font-weight: 800; padding: 0">{{s.text}}</button>
+      </sc-for>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":780}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const s = this.state || {};
+    const friends = { 'Дамир': '#6B6FA0', 'Жека': '#5E7F73', 'Тимур': '#4F7792', 'Арсен': '#8A5E7A', 'Алихан': '#6F7A7C' };
+    const def = { 0: 'Дамир', 2: 'Жека', 6: 'Тимур', 3: 'Арсен', 5: 'Алихан' };
+    const pos = s.pos || def;
+    const sel = s.sel || null;
+    const dirs = ['впереди', 'впереди справа', 'справа', 'сзади справа', 'сзади', 'сзади слева', 'слева', 'впереди слева'];
+    const slots = dirs.map((dir, i) => {
+      const a = (i * 45 - 90) * Math.PI / 180;
+      const name = pos[i];
+      const picked = name && name === sel;
+      return {
+        x: (230 + Math.cos(a) * 170) + 'px', y: (230 + Math.sin(a) * 170) + 'px',
+        text: name ? name[0] : '',
+        label: name ? `${name}, ${dir}` : `Пустое место: ${dir}`,
+        bg: name ? friends[name] : 'rgba(255,255,255,.04)',
+        border: name ? '0' : '1.5px dashed rgba(255,255,255,.3)',
+        ring: picked ? '0 0 0 3px #0e1317, 0 0 0 5px #E9A35B' : 'none',
+        click: () => {
+          if (name) return this.setState({ sel: name === sel ? null : name });
+          if (!sel) return;
+          const next = {};
+          Object.keys(pos).forEach((k) => { if (pos[k] !== sel) next[k] = pos[k]; });
+          next[i] = sel;
+          this.setState({ pos: next, sel: null });
+        }
+      };
+    });
+    const where = sel ? dirs[Number(Object.keys(pos).find((k) => pos[k] === sel))] : null;
+    return {
+      slots,
+      hint: sel ? `${sel} сейчас ${where}. Нажми на пустое место` : 'Выбери друга на круге',
+      auto: () => this.setState({ pos: def, sel: null })
+    };
+  }
+}
+</script>
+</body>
+</html>

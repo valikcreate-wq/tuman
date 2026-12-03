@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Туман: полная кастомизация</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=Unbounded:wght@500;700&family=Lora:wght@500;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+button{font-family:inherit;cursor:pointer}
+input[type=range]{width:100%;height:26px;margin:0;cursor:pointer}
+.bg3{background-image:url(/_blob/9ec215921a8d8e855110052a56b73c7c)}
+</style>
+</helmet>
+<div style="position: relative; width: 100%; height: 780px; overflow: hidden; font-family: Manrope, system-ui, sans-serif; color: #F1F2EE; background: #11171b">
+  <div aria-hidden="true" class="bg3" style="position: absolute; inset: 0; background-size: cover; background-position: center"></div>
+  <div aria-hidden="true" style="position: absolute; inset: 0; background: rgba(6,9,11,.45)"></div>
+
+  <div style="position: relative; height: 100%; padding: 24px; box-sizing: border-box; display: flex; gap: 16px; flex-wrap: wrap">
+    <nav aria-label="Разделы настроек" style="flex: 0 0 200px; border-radius: 20px; background: rgba(14,19,23,.68); backdrop-filter: blur(28px); border: 1px solid rgba(255,255,255,.1); padding: 20px 12px; box-sizing: border-box; display: flex; flex-direction: column; gap: 4px">
+      <div style="padding: 0 10px 12px; font-size: 11px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: #B4BDBD">Настройки</div>
+      <a href="Backgrounds.dc.html" style="padding: 11px 12px; border-radius: 12px; color: #D6DAD6; text-decoration: none; font-size: 14px; font-weight: 600">Фон</a>
+      <span style="padding: 11px 12px; border-radius: 12px; background: rgba(255,255,255,.1); font-size: 14px; font-weight: 700">Свой стиль</span>
+      <span style="padding: 11px 12px; border-radius: 12px; color: #D6DAD6; font-size: 14px; font-weight: 600">Звук и микрофон</span>
+      <span style="padding: 11px 12px; border-radius: 12px; color: #D6DAD6; font-size: 14px; font-weight: 600">Горячие клавиши</span>
+      <span style="padding: 11px 12px; border-radius: 12px; color: #D6DAD6; font-size: 14px; font-weight: 600">Оверлей в игре</span>
+    </nav>
+
+    <section style="flex: 1 1 400px; min-width: 0; border-radius: 20px; background: rgba(14,19,23,.68); backdrop-filter: blur(28px); border: 1px solid rgba(255,255,255,.1); padding: 24px 26px; box-sizing: border-box; display: flex; flex-direction: column; gap: 18px; overflow: auto">
+      <h1 style="margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -.02em">Свой стиль</h1>
+
+      <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px">
+        <sc-for list="{{colors}}" as="c" hint-placeholder-count="3">
+          <label style="display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 14px; background: rgba(255,255,255,.06); cursor: pointer">
+            <span style="font-size: 12px; font-weight: 700">{{c.label}}</span>
+            <span style="position: relative; display: flex; align-items: center; gap: 8px">
+              <span style="width: 28px; height: 28px; border-radius: 8px; background: {{c.value}}; box-shadow: inset 0 0 0 1px rgba(255,255,255,.25)"></span>
+              <span style="font-size: 12px; color: #B4BDBD; font-family: ui-monospace, Consolas, monospace">{{c.value}}</span>
+              <input type="color" aria-label="{{c.label}}" value="{{c.value}}" onChange="{{c.set}}" style="position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer">
+            </span>
+          </label>
+        </sc-for>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 8px">
+        <div style="font-size: 13px; font-weight: 700">Шрифт</div>
+        <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px">
+          <sc-for list="{{fonts}}" as="f" hint-placeholder-count="4">
+            <button onClick="{{f.pick}}" style="height: 52px; border-radius: 12px; border: 0; background: {{f.bg}}; color: {{f.fg}}; font-family: {{f.family}}; font-size: 15px; font-weight: 700">{{f.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 8px">
+        <div style="font-size: 13px; font-weight: 700">Размер интерфейса</div>
+        <div style="display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: rgba(255,255,255,.07)">
+          <sc-for list="{{scales}}" as="s" hint-placeholder-count="4">
+            <button onClick="{{s.pick}}" style="flex: 1; height: 34px; border-radius: 9px; border: 0; font-size: 13px; font-weight: 600; background: {{s.bg}}; color: {{s.fg}}">{{s.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px">
+        <sc-for list="{{sliders}}" as="r" hint-placeholder-count="3">
+          <div style="display: flex; flex-direction: column; gap: 4px">
+            <div style="display: flex; justify-content: space-between; font-size: 12px"><span style="font-weight: 700">{{r.label}}</span><span style="color: #B4BDBD">{{r.shown}}</span></div>
+            <input type="range" aria-label="{{r.label}}" min="{{r.min}}" max="{{r.max}}" value="{{r.value}}" onChange="{{r.set}}" style="accent-color: {{accent}}">
+          </div>
+        </sc-for>
+      </div>
+
+      <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto">
+        <button style="height: 42px; padding: 0 16px; border-radius: 12px; border: 0; background: rgba(255,255,255,.08); color: #F1F2EE; font-size: 13px; font-weight: 600">Экспорт темы в файл</button>
+        <button style="height: 42px; padding: 0 16px; border-radius: 12px; border: 0; background: rgba(255,255,255,.08); color: #F1F2EE; font-size: 13px; font-weight: 600">Импорт темы от друга</button>
+        <button onClick="{{reset}}" style="height: 42px; padding: 0 16px; border-radius: 12px; border: 0; background: transparent; color: #B4BDBD; font-size: 13px; font-weight: 600">Сбросить</button>
+      </div>
+    </section>
+
+    <section aria-label="Живой предпросмотр" style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 10px">
+      <div style="font-size: 11px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: #E6EAE8">Так будет выглядеть</div>
+      <div style="flex: 1; min-height: 0; display: flex; flex-direction: column; border-radius: {{radius}}; background: {{panelBg}}; backdrop-filter: {{blurCss}}; border: 1px solid rgba(255,255,255,.12); color: {{text}}; font-family: {{family}}; font-size: {{fs}}; overflow: hidden">
+        <div style="padding: 1em 1.2em; border-bottom: 1px solid rgba(127,127,127,.2); font-weight: 700">#&#8202;общий</div>
+        <div style="flex: 1; padding: 1.2em; display: flex; flex-direction: column; justify-content: flex-end; gap: 1em">
+          <div style="display: flex; align-items: center; gap: .8em; padding: .6em; border-radius: {{radiusSm}}; background: rgba(127,127,127,.12)">
+            <span style="width: 2.4em; height: 2.4em; border-radius: 50%; background: #6B6FA0; box-shadow: 0 0 0 2px rgba(0,0,0,.4), 0 0 0 4px {{accent}}; display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700">Д</span>
+            <span style="flex: 1"><b>Дамир</b><br><span style="opacity: .7; font-size: .85em">Говорит</span></span>
+          </div>
+          <div><b>Жека</b> <span style="opacity: .6; font-size: .8em">21:05</span><div style="margin-top: .2em; opacity: .9">го ещё одну</div></div>
+          <div><b>Тимур</b> <span style="opacity: .6; font-size: .8em">21:06</span>
+            <div style="margin-top: .4em; width: 11em; height: 6.5em; border-radius: {{radiusSm}}; background: rgba(127,127,127,.2); display: flex; align-items: center; justify-content: center; font-size: .8em; opacity: .8">[GIF]</div>
+          </div>
+        </div>
+        <div style="margin: 0 1em 1em; display: flex; align-items: center; gap: .6em; padding: .4em .4em .4em 1em; border-radius: {{radiusSm}}; background: rgba(127,127,127,.14)">
+          <span style="flex: 1; opacity: .6">Написать…</span>
+          <span style="padding: .5em .9em; border-radius: {{radiusXs}}; background: {{accent}}; color: #15110b; font-weight: 700; font-size: .85em">Отправить</span>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":780}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const s = this.state || {};
+    const accent = s.accent || '#E9A35B';
+    const panel = s.panel || '#0E1317';
+    const text = s.text || '#F1F2EE';
+    const font = s.font || 'Manrope';
+    const scale = s.scale || 100;
+    const r = s.r ?? 20, op = s.op ?? 35, bl = s.bl ?? 28;
+    const hex = panel.replace('#', '');
+    const rgb = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(',');
+    const set = (k) => (e) => this.setState({ [k]: e.target.value.toUpperCase ? e.target.value.toUpperCase() : e.target.value });
+    const num = (k) => (e) => this.setState({ [k]: Number(e.target.value) });
+    const families = { Manrope: 'Manrope, sans-serif', Unbounded: 'Unbounded, sans-serif', Lora: 'Lora, serif', Mono: '"JetBrains Mono", monospace' };
+    return {
+      accent, text,
+      colors: [
+        { label: 'Акцент', value: accent, set: set('accent') },
+        { label: 'Панели', value: panel, set: set('panel') },
+        { label: 'Текст', value: text, set: set('text') }
+      ],
+      fonts: Object.keys(families).map((k) => ({
+        label: k === 'Mono' ? 'Mono' : k, family: families[k],
+        bg: k === font ? '#F1F2EE' : 'rgba(255,255,255,.07)', fg: k === font ? '#141a1e' : '#F1F2EE',
+        pick: () => this.setState({ font: k })
+      })),
+      scales: [90, 100, 110, 125].map((v) => ({
+        label: v + '%', bg: v === scale ? '#F1F2EE' : 'transparent', fg: v === scale ? '#141a1e' : '#D6DAD6',
+        pick: () => this.setState({ scale: v })
+      })),
+      sliders: [
+        { label: 'Скругление', min: 0, max: 32, value: r, shown: r + ' px', set: num('r') },
+        { label: 'Прозрачность', min: 0, max: 90, value: op, shown: op + '%', set: num('op') },
+        { label: 'Размытие', min: 0, max: 40, value: bl, shown: bl ? bl + ' px' : 'Выкл', set: num('bl') }
+      ],
+      family: families[font],
+      fs: (14 * scale / 100) + 'px',
+      radius: r + 'px', radiusSm: Math.round(r * 0.6) + 'px', radiusXs: Math.round(r * 0.4) + 'px',
+      panelBg: `rgba(${rgb},${(1 - op / 100).toFixed(2)})`,
+      blurCss: `blur(${bl}px) saturate(1.3)`,
+      reset: () => this.setState({ accent: null, panel: null, text: null, font: null, scale: null, r: null, op: null, bl: null })
+    };
+  }
+}
+</script>
+</body>
+</html>

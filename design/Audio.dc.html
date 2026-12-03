@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Туман: звук, клавиши и игра</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+button,select{font-family:inherit;cursor:pointer}
+select{appearance:none}
+.bg6{background-image:url(/_blob/a12e4e7106dddb6cafdbec02b103d104)}
+</style>
+</helmet>
+<div style="position: relative; width: 100%; height: 780px; overflow: hidden; font-family: Manrope, system-ui, sans-serif; color: #F1F2EE; background: #11171b">
+  <div aria-hidden="true" class="bg6" style="position: absolute; inset: 0; background-size: cover; background-position: center"></div>
+  <div aria-hidden="true" style="position: absolute; inset: 0; background: rgba(6,9,11,.5)"></div>
+
+  <div style="position: relative; height: 100%; padding: 24px; box-sizing: border-box; display: flex; gap: 16px; flex-wrap: wrap">
+    <nav aria-label="Разделы настроек" style="flex: 0 0 200px; border-radius: 20px; background: rgba(14,19,23,.68); backdrop-filter: blur(28px); border: 1px solid rgba(255,255,255,.1); padding: 20px 12px; box-sizing: border-box; display: flex; flex-direction: column; gap: 4px">
+      <div style="padding: 0 10px 12px; font-size: 11px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: #B4BDBD">Настройки</div>
+      <a href="Backgrounds.dc.html" style="padding: 11px 12px; border-radius: 12px; color: #D6DAD6; text-decoration: none; font-size: 14px; font-weight: 600">Фон</a>
+      <a href="Customize.dc.html" style="padding: 11px 12px; border-radius: 12px; color: #D6DAD6; text-decoration: none; font-size: 14px; font-weight: 600">Свой стиль</a>
+      <span style="padding: 11px 12px; border-radius: 12px; background: rgba(255,255,255,.1); font-size: 14px; font-weight: 700">Звук и клавиши</span>
+      <div style="flex: 1"></div>
+      <button style="height: 40px; border-radius: 12px; border: 1px solid rgba(255,255,255,.15); background: transparent; color: #D6DAD6; font-size: 13px; font-weight: 600">Сообщить о баге</button>
+      <div style="padding: 8px 10px 0; font-size: 11px; color: #8F9A9A">Туман 0.1 beta · последняя версия</div>
+    </nav>
+
+    <section style="flex: 1 1 400px; min-width: 0; border-radius: 20px; background: rgba(14,19,23,.68); backdrop-filter: blur(28px); border: 1px solid rgba(255,255,255,.1); padding: 22px 24px; box-sizing: border-box; display: flex; flex-direction: column; gap: 16px; overflow: auto">
+      <h1 style="margin: 0; font-size: 22px; font-weight: 800">Голос</h1>
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+        <div style="display: flex; flex-direction: column; gap: 6px">
+          <label for="mic" style="font-size: 12px; font-weight: 700">Микрофон</label>
+          <select id="mic" style="height: 42px; padding: 0 12px; border-radius: 12px; border: 1px solid rgba(255,255,255,.12); background: rgba(255,255,255,.07); color: #F1F2EE; font-size: 13px">
+            <option>HyperX QuadCast S</option><option>Микрофон гарнитуры</option><option>По умолчанию Windows</option>
+          </select>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 6px">
+          <label for="out" style="font-size: 12px; font-weight: 700">Наушники</label>
+          <select id="out" style="height: 42px; padding: 0 12px; border-radius: 12px; border: 1px solid rgba(255,255,255,.12); background: rgba(255,255,255,.07); color: #F1F2EE; font-size: 13px">
+            <option>Наушники (USB Audio)</option><option>Динамики Realtek</option><option>По умолчанию Windows</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 12px">
+        <div role="img" aria-label="Уровень микрофона" style="flex: 1; display: flex; gap: 3px; height: 22px; align-items: center">
+          <sc-for list="{{meter}}" as="b" hint-placeholder-count="24">
+            <span style="flex: 1; height: {{b.h}}; border-radius: 2px; background: {{b.c}}"></span>
+          </sc-for>
+        </div>
+        <button style="height: 38px; padding: 0 14px; border-radius: 10px; border: 0; background: rgba(255,255,255,.1); color: #F1F2EE; font-size: 12px; font-weight: 700">Проверить себя</button>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 8px">
+        <div style="font-size: 12px; font-weight: 700">Как включается микрофон</div>
+        <div style="display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: rgba(255,255,255,.07)">
+          <sc-for list="{{modes}}" as="m" hint-placeholder-count="2">
+            <button onClick="{{m.pick}}" style="flex: 1; height: 36px; border-radius: 9px; border: 0; font-size: 13px; font-weight: 600; background: {{m.bg}}; color: {{m.fg}}">{{m.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+
+      <sc-for list="{{toggles}}" as="t" hint-placeholder-count="2">
+        <div style="display: flex; align-items: center; gap: 14px">
+          <div style="flex: 1">
+            <div style="font-size: 14px; font-weight: 700">{{t.label}}</div>
+            <div style="font-size: 12px; color: #B4BDBD">{{t.hint}}</div>
+          </div>
+          <button onClick="{{t.flip}}" aria-pressed="{{t.on}}" aria-label="{{t.label}}" style="position: relative; width: 48px; height: 28px; border-radius: 14px; border: 0; background: {{t.track}}; flex-shrink: 0">
+            <span style="position: absolute; top: 3px; left: {{t.knob}}; width: 22px; height: 22px; border-radius: 50%; background: #fff"></span>
+          </button>
+        </div>
+      </sc-for>
+
+      <div style="display: flex; flex-direction: column; gap: 8px">
+        <div style="font-size: 12px; font-weight: 700">Сила шумодава</div>
+        <div style="display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: rgba(255,255,255,.07)">
+          <sc-for list="{{levels}}" as="l" hint-placeholder-count="3">
+            <button onClick="{{l.pick}}" style="flex: 1; height: 34px; border-radius: 9px; border: 0; font-size: 13px; font-weight: 600; background: {{l.bg}}; color: {{l.fg}}">{{l.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+    </section>
+
+    <section style="flex: 1 1 400px; min-width: 0; border-radius: 20px; background: rgba(14,19,23,.68); backdrop-filter: blur(28px); border: 1px solid rgba(255,255,255,.1); padding: 22px 24px; box-sizing: border-box; display: flex; flex-direction: column; gap: 16px; overflow: auto">
+      <h2 style="margin: 0; font-size: 22px; font-weight: 800">Клавиши и клипы</h2>
+      <sc-for list="{{binds}}" as="k" hint-placeholder-count="3">
+        <div style="display: flex; align-items: center; gap: 12px">
+          <div style="flex: 1">
+            <div style="font-size: 14px; font-weight: 700">{{k.label}}</div>
+            <div style="font-size: 12px; color: #B4BDBD">{{k.hint}}</div>
+          </div>
+          <button style="min-width: 64px; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,.2); border-bottom-width: 3px; background: rgba(255,255,255,.06); color: #F1F2EE; font-size: 13px; font-weight: 800; font-family: ui-monospace, Consolas, monospace">{{k.key}}</button>
+        </div>
+      </sc-for>
+      <div style="padding: 10px 12px; border-radius: 12px; background: rgba(255,255,255,.05); font-size: 12px; color: #C9D0D0; display: flex; justify-content: space-between; gap: 10px">
+        <span>Клипы сохраняются у того, кто нажал</span>
+        <span style="font-family: ui-monospace, Consolas, monospace; color: #E9A35B">Видео\Туман\Клипы</span>
+      </div>
+
+      <h2 style="margin: 4px 0 0; font-size: 18px; font-weight: 800">Саундборд</h2>
+      <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px">
+        <sc-for list="{{sounds}}" as="s" hint-placeholder-count="5">
+          <button style="height: 52px; border-radius: 12px; border: 0; background: rgba(255,255,255,.08); color: #F1F2EE; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px">
+            <span style="font-size: 13px; font-weight: 700">{{s.name}}</span>
+            <span style="font-size: 11px; color: #B4BDBD; font-family: ui-monospace, Consolas, monospace">{{s.key}}</span>
+          </button>
+        </sc-for>
+        <button style="height: 52px; border-radius: 12px; border: 1.5px dashed rgba(255,255,255,.3); background: transparent; color: #D6DAD6; font-size: 12px; font-weight: 700">+ Звук до 5 сек</button>
+      </div>
+    </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":780}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const s = this.state || {};
+    const mode = s.mode || 'ptt';
+    const lvl = s.lvl || 'mid';
+    const on = { noise: s.noise ?? true, game: s.game ?? true, update: s.update ?? true };
+    const seg = (cur, id) => ({ bg: cur === id ? '#F1F2EE' : 'transparent', fg: cur === id ? '#141a1e' : '#D6DAD6' });
+    const hs = [6, 9, 14, 18, 22, 20, 16, 12, 18, 22, 19, 14, 10, 8, 6, 5, 4, 4, 3, 3, 3, 3, 3, 3];
+    return {
+      meter: hs.map((h, i) => ({ h: h + 'px', c: h > 4 ? (i > 14 ? '#E9A35B' : '#7FC79A') : 'rgba(255,255,255,.15)' })),
+      modes: [['ptt', 'Push-to-talk'], ['auto', 'Автоматически по голосу']].map(([id, label]) => ({ label, ...seg(mode, id), pick: () => this.setState({ mode: id }) })),
+      levels: [['low', 'Слабый'], ['mid', 'Средний'], ['high', 'Сильный']].map(([id, label]) => ({ label, ...seg(lvl, id), pick: () => this.setState({ lvl: id }) })),
+      toggles: [
+        ['noise', 'Шумодав', 'Убирает клаву, мышку и вентилятор'],
+        ['game', 'Игровой режим', 'В игре интерфейс выгружается, остаётся голос'],
+        ['update', 'Автообновление', 'Новая версия ставится сама при запуске']
+      ].map(([id, label, hint]) => ({
+        label, hint, on: String(on[id]),
+        track: on[id] ? '#E9A35B' : 'rgba(255,255,255,.18)', knob: on[id] ? '23px' : '3px',
+        flip: () => this.setState({ [id]: !on[id] })
+      })),
+      binds: [
+        { label: 'Говорить', hint: 'Для push-to-talk', key: 'V' },
+        { label: 'Выключить микрофон', hint: 'Работает и в игре', key: 'F7' },
+        { label: 'Клип последних 30 сек', hint: 'Сохраняет голос комнаты', key: 'F8' },
+        { label: 'Позвать в катку', hint: 'Всем в группе', key: 'F9' }
+      ],
+      sounds: [
+        { name: 'Ну всё', key: 'Num 1' }, { name: 'Бруh', key: 'Num 2' }, { name: 'Сирена', key: 'Num 3' },
+        { name: 'Аплодисменты', key: 'Num 4' }, { name: 'Ха-ха', key: 'Num 5' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>
