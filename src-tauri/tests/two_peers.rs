@@ -24,6 +24,7 @@ use iroh::SecretKey;
 use tuman_lib::{
     audio::{Audio, FRAME, RATE},
     auth::{self, Cert, SignedCert},
+    chat::GENERAL,
     net::{EventSink, Net},
 };
 
@@ -123,9 +124,11 @@ async fn access_and_voice() {
     assert_eq!(mac.members().len(), 2);
 
     // 4. Чат и голос.
-    zheka.send_chat("привет".into());
+    mac.set_voice(Some(GENERAL.into())).unwrap();
+    zheka.set_voice(Some(GENERAL.into())).unwrap();
+    zheka.send_chat(GENERAL, "привет".into(), vec![]).unwrap();
     wait_for("сообщение Жеки дошло", 5, || has_event(&log_mac, "chat", |v| v["text"] == "привет" && v["nick"] == "Жека")).await;
-    mac.send_chat("здорово".into());
+    mac.send_chat(GENERAL, "здорово".into(), vec![]).unwrap();
     wait_for("ответ Валеры дошёл", 5, || has_event(&log_z, "chat", |v| v["text"] == "здорово" && v["nick"] == "Валера")).await;
     send_tone(&zheka, 30);
     wait_for("голос Жеки у Валеры", 5, || audio_mac.debug_buffered(&id_bytes(&zheka)) >= 25).await;
@@ -135,7 +138,7 @@ async fn access_and_voice() {
     // Админ сменил ник: Жека видит новый ник без переподключения.
     assert!(mac.set_nick("ЖЕКА".into()).is_err(), "админ не может взять ник друга");
     mac.set_nick("Валерон".into()).unwrap();
-    mac.send_chat("я сменил ник".into());
+    mac.send_chat(GENERAL, "я сменил ник".into(), vec![]).unwrap();
     wait_for("новый ник админа у Жеки", 5, || has_event(&log_z, "chat", |v| v["nick"] == "Валерон")).await;
 
     // 5. Тот же код второй раз не работает.
@@ -150,17 +153,23 @@ async fn access_and_voice() {
     // 6. Жека перезапускает Туман: тот же ключ и пропуск, заходит сам.
     zheka.shutdown().await;
     drop(zheka);
+    // Пока Жеки нет, Валера пишет: сообщение дойдёт, когда Жека вернётся.
+    mac.send_chat(GENERAL, "пока тебя не было".into(), vec![]).unwrap();
     let (ev_z2, log_z2) = sink();
     let audio_z2 = Audio::new();
     let zheka = Net::start(ev_z2, dir_zheka.clone(), String::new(), audio_z2, apub).await.unwrap();
     assert!(zheka.state().member, "пропуск сохранился на диске");
     wait_for("после перезапуска Жека снова в голосе без кода", 40, || zheka.peer_count() == 1).await;
+    assert!(zheka.messages(GENERAL).iter().any(|m| m.text == "привет"), "история сохранилась на диске");
+    wait_for("Жека получил то, что пропустил", 10, || has_event(&log_z2, "chat", |v| v["text"] == "пока тебя не было")).await;
+    assert!(zheka.messages(GENERAL).iter().any(|m| m.text == "пока тебя не было"));
 
     // 7. Второй комп админа.
     let admin_code = mac.export_admin("пароль-123").unwrap();
     assert!(mac.export_admin("123").is_err(), "короткий пароль не принимается");
-    let (ev_pc, _) = sink();
-    let pc = Net::start(ev_pc, temp_dir("pc"), String::new(), Audio::new(), apub).await.unwrap();
+    let (ev_pc, log_pc) = sink();
+    let audio_pc = Audio::new();
+    let pc = Net::start(ev_pc, temp_dir("pc"), String::new(), audio_pc.clone(), apub).await.unwrap();
     assert!(pc.import_admin(&admin_code, "не тот").is_err(), "неверный пароль");
     assert!(!pc.state().admin);
     pc.set_nick("Валера ПК".into()).unwrap();
@@ -169,6 +178,25 @@ async fn access_and_voice() {
     wait_for("ПК нашёл Mac и Жеку сам", 40, || pc.peer_count() == 2 && zheka.peer_count() == 2).await;
     let code2 = pc.create_invite().unwrap();
     assert!(code2.starts_with("TUMAN-"), "ПК тоже создаёт коды");
+    wait_for("ПК получил историю общего чата", 10, || pc.messages(GENERAL).iter().any(|m| m.text == "пока тебя не было")).await;
+
+    // Закрытая группа Валеры (Mac и ПК), Жеки там нет.
+    let cs = mac.create_group("CS пати", &[pc.id()]).unwrap();
+    wait_for("ПК видит новую группу", 10, || pc.groups().iter().any(|g| g.id == cs.id)).await;
+    assert!(zheka.groups().iter().all(|g| g.id != cs.id), "Жека чужую группу не видит");
+    mac.send_chat(&cs.id, "только для своих".into(), vec![]).unwrap();
+    wait_for("сообщение группы дошло до ПК", 10, || has_event(&log_pc, "chat", |v| v["text"] == "только для своих")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!has_event(&log_z2, "chat", |v| v["text"] == "только для своих"), "Жеке не пришло");
+    assert!(zheka.send_chat(&cs.id, "пусти".into(), vec![]).is_err(), "Жека не может писать в чужую группу");
+
+    // Голос по каналам: ПК не в голосе, ему голос Валеры не идёт; Жека в «Общем» слышит.
+    pc.set_voice(None).unwrap();
+    zheka.set_voice(Some(GENERAL.into())).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    send_tone(&mac, 30);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(audio_pc.debug_buffered(&id_bytes(&mac)), 0, "кто не в голосе, тот не слышит");
 
     // 8. Чужой без пропуска и с поддельным пропуском.
     assert_eq!(stranger.peer_count(), 0);

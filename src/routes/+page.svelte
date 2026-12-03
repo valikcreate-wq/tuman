@@ -8,8 +8,9 @@
   import Settings from "$lib/Settings.svelte";
   import Splash from "$lib/Splash.svelte";
 
-  type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean };
-  type Chat = { from: string; nick: string; text: string; ts: number; mine: boolean };
+  type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean; voice: string | null };
+  type Chat = { id: string; group: string; from: string; nick: string; text: string; ts: number; mine: boolean };
+  type Group = { id: string; name: string; members: string[] };
   type Devices = { inputs: string[]; outputs: string[] };
   type StateV = { id: string; nick: string; member: boolean; admin: boolean; join: string };
   type Req = { id: string; nick: string; key: string; at: number };
@@ -37,6 +38,62 @@
   let meSpeaking = $state(false);
   let messages: Chat[] = $state([]);
   let draft = $state("");
+
+  // Группы и голос
+  let groups: Group[] = $state([{ id: "general", name: "Общий", members: [] }]);
+  let current = $state("general");
+  let voiceGroup: string | null = $state(null);
+  let unread: Record<string, number> = $state({});
+  const cur = $derived(groups.find((g) => g.id === current) ?? groups[0]);
+  const inVoiceHere = $derived(voiceGroup === current);
+  const voicePeers = $derived(peers.filter((p) => p.voice === current));
+  const onlineNotInVoice = $derived(
+    peers.filter((p) => p.voice !== current && (current === "general" || cur.members.includes(p.id))),
+  );
+  function short(name: string) {
+    const w = name.trim().split(/\s+/);
+    return (w.length > 1 ? w[0][0] + w[1][0] : name.slice(0, 2)).toUpperCase();
+  }
+  async function openGroup(id: string) {
+    current = id;
+    unread[id] = 0;
+    messages = inTauri ? await invoke<Chat[]>("list_messages", { group: id }) : [];
+    scrollDown();
+  }
+  async function setVoiceGroup(g: string | null) {
+    try {
+      await invoke("set_voice_group", { group: g });
+      voiceGroup = g;
+    } catch (err) {
+      say(String(err));
+    }
+  }
+
+  // Создать группу / позвать в группу
+  let groupDialog: "create" | "add" | null = $state(null);
+  let groupName = $state("");
+  let picked: Record<string, boolean> = $state({});
+  function openGroupDialog(kind: "create" | "add") {
+    groupDialog = kind;
+    groupName = "";
+    picked = {};
+  }
+  async function submitGroup(e: SubmitEvent) {
+    e.preventDefault();
+    const ids = Object.keys(picked).filter((k) => picked[k]);
+    try {
+      if (groupDialog === "create") {
+        const g = await invoke<Group>("create_group", { name: groupName, members: ids });
+        groupDialog = null;
+        await openGroup(g.id);
+      } else {
+        await invoke("add_members", { group: current, members: ids });
+        groupDialog = null;
+      }
+    } catch (err) {
+      say(String(err));
+    }
+  }
 
   let openMic = $state(false);
   let muted = $state(false);
@@ -100,8 +157,19 @@
           { id: "d", nick: "Дамир", admin: false, online: false, me: false },
         ];
         peers = [
-          { id: "z", nick: "Жека", speaking: true, ping_ms: 14, relay: false },
-          { id: "d", nick: "Дамир", speaking: false, ping_ms: 41, relay: true },
+          { id: "z", nick: "Жека", speaking: true, ping_ms: 14, relay: false, voice: "general" },
+          { id: "d", nick: "Дамир", speaking: false, ping_ms: 41, relay: true, voice: null },
+        ];
+        groups = [
+          { id: "general", name: "Общий", members: ["v", "z", "d"] },
+          { id: "cs", name: "CS2 пати", members: ["v", "z"] },
+        ];
+        unread = { cs: 3 };
+        voiceGroup = "general";
+        const t = Date.now();
+        messages = [
+          { id: "1", group: "general", from: "z", nick: "Жека", text: "го катку", ts: t - 86400000, mine: false },
+          { id: "2", group: "general", from: "v", nick: "Валера", text: "через 5 минут", ts: t - 60000, mine: true },
         ];
         loaded = true;
         showAccess = new URLSearchParams(location.search).get("panel") !== "none";
@@ -114,9 +182,14 @@
       meSpeaking = e.payload[1];
     }).then((f) => offs.push(f));
     listen<Chat>("chat", (e) => {
-      messages.push(e.payload);
-      scrollDown();
+      if (e.payload.group === current) {
+        messages.push(e.payload);
+        scrollDown();
+      } else {
+        unread[e.payload.group] = (unread[e.payload.group] ?? 0) + 1;
+      }
     }).then((f) => offs.push(f));
+    listen<Group[]>("groups", (e) => (groups = e.payload)).then((f) => offs.push(f));
     listen<string>("toast", (e) => say(e.payload)).then((f) => offs.push(f));
     listen<StateV>("state", (e) => {
       me = e.payload;
@@ -125,9 +198,10 @@
     listen<Req[]>("requests", (e) => (requests = e.payload)).then((f) => offs.push(f));
     listen<Member[]>("members", (e) => (members = e.payload)).then((f) => offs.push(f));
 
-    invoke<StateV & { open_mic: boolean; volumes: Record<string, number> }>("get_me")
+    invoke<StateV & { open_mic: boolean; volumes: Record<string, number>; voice: string | null }>("get_me")
       .then((m) => {
         volumes = m.volumes ?? {};
+        voiceGroup = m.voice;
         me = { id: m.id, nick: m.nick, member: m.member, admin: m.admin, join: m.join };
         openMic = m.open_mic;
         loaded = true;
@@ -139,6 +213,8 @@
 
   async function loadAccess() {
     members = await invoke<Member[]>("list_members");
+    groups = await invoke<Group[]>("list_groups");
+    if (!messages.length) await openGroup(current);
     if (me.admin) requests = await invoke<Req[]>("list_requests");
   }
 
@@ -164,7 +240,7 @@
     if (!text) return;
     if (!inTauri) return;
     try {
-      const m = await invoke<Chat>("send_chat", { text });
+      const m = await invoke<Chat>("send_chat", { group: current, text });
       messages.push(m);
       draft = "";
       scrollDown();
@@ -190,8 +266,16 @@
   function time(ts: number) {
     return new Date(ts).toTimeString().slice(0, 5);
   }
+  function dayLabel(ts: number) {
+    const d = new Date(ts);
+    const today = new Date();
+    const y = new Date(Date.now() - 86400000);
+    if (d.toDateString() === today.toDateString()) return "Сегодня";
+    if (d.toDateString() === y.toDateString()) return "Вчера";
+    return d.toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
+  }
 
-  const onlinePings = $derived(peers.map((p) => p.ping_ms).filter((x): x is number => x != null));
+  const onlinePings = $derived(voicePeers.map((p) => p.ping_ms).filter((x): x is number => x != null));
   const avgPing = $derived(onlinePings.length ? Math.round(onlinePings.reduce((a, b) => a + b, 0) / onlinePings.length) : null);
   const modeText = $derived(muted ? "Микрофон выключен" : deafened ? "Звук выключен" : openMic ? "Открытый микрофон" : "Push-to-talk · V");
 </script>
@@ -208,11 +292,16 @@
     {:else}
     <div class="cols">
       <nav aria-label="Группы" class="groups glass">
-        <div class="g-wrap">
-          <span class="g-bar" style:height="28px"></span>
-          <button class="g active" aria-label="Туман" title="Туман">Т</button>
-        </div>
-        <button class="g-add" aria-label="Создать группу">
+        {#each groups as g (g.id)}
+          <div class="g-wrap">
+            <span class="g-bar" style:height={g.id === current ? "28px" : g.id === voiceGroup ? "8px" : "0px"}></span>
+            <button class="g" class:active={g.id === current} aria-label={g.name} title={g.name} onclick={() => openGroup(g.id)}>
+              {short(g.name)}
+              {#if unread[g.id]}<span class="badge">{unread[g.id] > 99 ? "99+" : unread[g.id]}</span>{/if}
+            </button>
+          </div>
+        {/each}
+        <button class="g-add" aria-label="Создать группу" title="Создать группу" onclick={() => openGroupDialog("create")}>
           <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
         </button>
         <div style="flex: 1"></div>
@@ -230,15 +319,21 @@
       <aside class="room glass">
         <div class="room-head">
           <div class="eyebrow">Группа · голос</div>
-          <h1>Туман</h1>
+          <h1>{cur.name}</h1>
           <div class="room-stat">
-            <span class="dot" style:background={peers.length ? "var(--ok)" : "var(--muted)"}></span>
-            {peers.length + 1} в голосе{#if avgPing != null} · {avgPing} мс{/if}
-            {#if peers.some((p) => p.relay)}· через релей{/if}
+            <span class="dot" style:background={voicePeers.length || inVoiceHere ? "var(--ok)" : "var(--muted)"}></span>
+            {voicePeers.length + (inVoiceHere ? 1 : 0)} в голосе{#if avgPing != null} · {avgPing} мс{/if}
+            {#if voicePeers.some((p) => p.relay)}· через релей{/if}
           </div>
+          {#if !inVoiceHere}
+            <button class="join-voice" onclick={() => setVoiceGroup(current)}>
+              {voiceGroup ? `Перейти в голос «${cur.name}»` : "Войти в голос"}
+            </button>
+          {/if}
         </div>
 
         <div class="members">
+          {#if inVoiceHere}
           <div class="member" class:speaking={meSpeaking}>
             <div class="ava" style:background="var(--accent)" style:color="var(--on-accent)">{(nick || "?")[0]}</div>
             <div class="m-text">
@@ -252,7 +347,8 @@
               <div role="img" aria-label="Говорит" class="eq"><span style="height:6px"></span><span style="height:14px"></span><span style="height:9px"></span></div>
             {/if}
           </div>
-          {#each peers as p (p.id)}
+          {/if}
+          {#each voicePeers as p (p.id)}
             <button class="member as-btn" class:speaking={p.speaking} onclick={() => (card = p)} title="Громкость и связь">
               <div class="ava" style:background={colorFor(p.id)}>{(p.nick || "?")[0]}</div>
               <div class="m-text">
@@ -266,6 +362,21 @@
               {/if}
             </button>
           {/each}
+          {#each onlineNotInVoice as p (p.id)}
+            <button class="member as-btn away" onclick={() => (card = p)} title="Громкость и связь">
+              <div class="ava" style:background={colorFor(p.id)}>{(p.nick || "?")[0]}</div>
+              <div class="m-text">
+                <div class="m-name">{p.nick}</div>
+                <div class="m-status">{p.voice ? `В голосе «${groups.find((g) => g.id === p.voice)?.name ?? "другой группы"}»` : "В сети, не в голосе"}</div>
+              </div>
+            </button>
+          {/each}
+          {#if current !== "general"}
+            <button class="invite" onclick={() => openGroupDialog("add")}>
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
+              Позвать в группу
+            </button>
+          {/if}
           <button class="invite" onclick={openInvite}>
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
             Пригласить друга по коду
@@ -276,7 +387,7 @@
           <div class="me-ava">{(nick || "?")[0]}</div>
           <button class="m-text me-open" onclick={() => openSettings("audio")} title="Звук и профиль">
             <div class="me-name">{nick || "Я"}</div>
-            <div class="me-sub">{modeText}</div>
+            <div class="me-sub">{voiceGroup ? modeText : "Не в голосе"}</div>
           </button>
           <button class="icon-btn" class:off={muted} aria-label={muted ? "Включить микрофон" : "Выключить микрофон"} aria-pressed={muted} onclick={toggleMute}>
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0M12 18v4"></path></svg>
@@ -284,10 +395,7 @@
           <button class="icon-btn" class:off={deafened} aria-label={deafened ? "Включить звук" : "Выключить звук"} aria-pressed={deafened} onclick={toggleDeaf}>
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 14v-2a9 9 0 0 1 18 0v2"></path><rect x="3" y="14" width="5" height="7" rx="2"></rect><rect x="16" y="14" width="5" height="7" rx="2"></rect></svg>
           </button>
-          <button class="icon-btn" aria-label="Оформление" title="Оформление" onclick={() => openSettings("bg")}>
-            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22a10 10 0 1 1 10-10c0 2.8-2.2 4-4 4h-2.2a2 2 0 0 0-1.4 3.4A1.5 1.5 0 0 1 12 22z"></path><circle cx="7.5" cy="10.5" r="1.3"></circle><circle cx="12" cy="7" r="1.3"></circle><circle cx="16.5" cy="10.5" r="1.3"></circle></svg>
-          </button>
-          <button class="icon-btn hang" aria-label="Выйти" style="display:none">
+          <button class="icon-btn hang" aria-label="Выйти из голоса" title="Выйти из голоса" disabled={!voiceGroup} onclick={() => setVoiceGroup(null)}>
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.9v3a2 2 0 0 1-2.2 2A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z" transform="rotate(135 12 12)"></path></svg>
           </button>
         </div>
@@ -297,8 +405,8 @@
         <div class="chat-head">
           <div class="ch-title">
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2" stroke-linecap="round"><path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"></path></svg>
-            <span class="ch-name">общий</span>
-            <span class="ch-sub">· {peers.length} {peers.length === 1 ? "друг" : "друзей"} в сети</span>
+            <span class="ch-name">{cur.name.toLowerCase()}</span>
+            <span class="ch-sub">· {current === "general" ? members.length : cur.members.length} в группе</span>
           </div>
           <div class="pill">
             <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="11" width="18" height="11" rx="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
@@ -307,7 +415,6 @@
         </div>
 
         <div class="msgs" bind:this={msgsEl}>
-          <div class="day">Сегодня</div>
           {#if messages.length === 0}
             <div class="empty">
               {#if peers.length === 0}
@@ -317,7 +424,10 @@
               {/if}
             </div>
           {/if}
-          {#each messages as msg}
+          {#each messages as msg, i (msg.id)}
+            {#if i === 0 || dayLabel(messages[i - 1].ts) !== dayLabel(msg.ts)}
+              <div class="day">{dayLabel(msg.ts)}</div>
+            {/if}
             <div class="msg">
               <div class="msg-ava" style:background={msg.mine ? "var(--accent)" : colorFor(msg.from)} style:color={msg.mine ? "var(--on-accent)" : "#fff"}>{(msg.nick || "?")[0]}</div>
               <div class="m-text">
@@ -331,7 +441,7 @@
         <form class="composer-wrap" onsubmit={send}>
           <div class="composer">
             <label for="msg" class="sr-only">Сообщение</label>
-            <input id="msg" bind:value={draft} placeholder="Написать в #общий" autocomplete="off" />
+            <input id="msg" bind:value={draft} placeholder="Написать в #{cur.name.toLowerCase()}" autocomplete="off" maxlength="4000" />
             <button type="button" class="c-btn gif" aria-label="Гифки">GIF</button>
             <button type="button" class="c-btn" aria-label="Прикрепить картинку">
               <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="9" cy="9" r="2"></circle><path d="m21 15-5-5L5 21"></path></svg>
@@ -360,6 +470,33 @@
 
   {#if showAccess && me.admin}
     <AccessPanel {requests} {members} onClose={() => (showAccess = false)} onError={say} />
+  {/if}
+
+  {#if groupDialog}
+    {@const others = members.filter((m) => !m.me && (groupDialog === "create" || !cur.members.includes(m.id)))}
+    <div class="modal-bg" role="presentation" onclick={(e) => e.target === e.currentTarget && (groupDialog = null)}>
+      <form class="modal glass" onsubmit={submitGroup}>
+        <h2>{groupDialog === "create" ? "Новая группа" : `Позвать в «${cur.name}»`}</h2>
+        {#if groupDialog === "create"}
+          <p>У группы свой чат и свой голосовой канал. Позвать можно только тех, кого принял админ.</p>
+          <input class="field" bind:value={groupName} maxlength="32" placeholder="Название, например CS2 пати" aria-label="Название группы" />
+        {/if}
+        <div class="pick">
+          {#each others as m (m.id)}
+            <label class="pick-row">
+              <input type="checkbox" bind:checked={picked[m.id]} />
+              <span class="ava sm" style:background={colorFor(m.id)}>{m.nick[0]}</span>
+              {m.nick}
+            </label>
+          {:else}
+            <p>{groupDialog === "create" ? "Пока некого звать: сначала прими друзей по коду." : "Все уже в группе."}</p>
+          {/each}
+        </div>
+        <button class="primary" type="submit" disabled={groupDialog === "create" ? !groupName.trim() : !Object.values(picked).some(Boolean)}>
+          {groupDialog === "create" ? "Создать" : "Позвать"}
+        </button>
+      </form>
+    </div>
   {/if}
 
   {#if card}
@@ -659,8 +796,53 @@
     font-weight: 700;
   }
   .me-sub {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: 11px;
     color: var(--muted);
+  }
+  .join-voice {
+    margin-top: 12px;
+    width: 100%;
+    height: 38px;
+    border: 0;
+    border-radius: 12px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 800;
+    font-size: 13px;
+  }
+  .member.away {
+    opacity: 0.6;
+  }
+  .hang:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .pick {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 260px;
+    overflow: auto;
+  }
+  .pick-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--panel);
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    accent-color: var(--accent);
+  }
+  .ava.sm {
+    width: 26px;
+    height: 26px;
+    font-size: 12px;
   }
   .as-btn {
     width: 100%;

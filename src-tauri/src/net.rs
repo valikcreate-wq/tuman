@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, Notify};
 use crate::{
     audio::Audio,
     auth::{self, Cert, Invites, Revocation, Roster, SignedCert, SignedRevocation},
+    chat::{self, Attachment, Group, Msg, SignedGroup, SignedMsg, Store, GENERAL},
 };
 
 const ALPN: &[u8] = b"tuman/1";
@@ -46,7 +47,13 @@ enum Ctrl {
     JoinAccepted { cert: SignedCert, roster: Roster },
     JoinDenied { reason: String },
     Roster { roster: Roster },
-    Chat { text: String, ts: u64 },
+    Chat { m: SignedMsg },
+    /// «Вот последнее, что я видел от каждого автора»
+    Sync { have: HashMap<String, u64> },
+    SyncData { msgs: Vec<SignedMsg>, groups: Vec<SignedGroup> },
+    Group { g: SignedGroup },
+    /// В голосе какой группы я сейчас (None = не в голосе)
+    Presence { voice: Option<String> },
 }
 
 /// Куда сеть сообщает о событиях (в приложении это окно, в тесте просто список).
@@ -59,15 +66,26 @@ pub struct PeerView {
     pub speaking: bool,
     pub ping_ms: Option<u32>,
     pub relay: bool,
+    pub voice: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
 pub struct ChatView {
+    pub id: String,
+    pub group: String,
     pub from: String,
     pub nick: String,
     pub text: String,
     pub ts: u64,
     pub mine: bool,
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct GroupView {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -102,6 +120,7 @@ struct Peer {
     nick: String,
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Ctrl>,
+    voice: Option<String>,
 }
 
 struct Request {
@@ -126,6 +145,8 @@ pub struct Net {
     join: RwLock<String>,
     local_nick: RwLock<String>,
     redial: Notify,
+    store: Store,
+    my_voice: RwLock<Option<String>>,
     audio: Arc<Audio>,
     events: EventSink,
 }
@@ -170,7 +191,10 @@ impl Net {
             .await
             .context("не удалось открыть сетевой порт")?;
 
+        let store = Store::open(&dir).context("не удалось открыть базу чата")?;
         let net = Arc::new(Self {
+            store,
+            my_voice: RwLock::new(None),
             endpoint,
             admin_key: RwLock::new(auth::load_admin_key(&dir, &admin_pub)),
             roster: RwLock::new(Roster::load(&dir, &admin_pub)),
@@ -188,6 +212,7 @@ impl Net {
             events,
         });
         net.refresh_own_admin_cert();
+        net.audio.set_in_voice(false);
 
         // Входящие соединения.
         let n = net.clone();
@@ -228,7 +253,7 @@ impl Net {
             loop {
                 tick.tick().await;
                 let view = n.peers_view();
-                let me_speaking = n.audio.is_transmitting();
+                let me_speaking = n.audio.is_transmitting() && n.my_voice.read().unwrap().is_some();
                 let json = serde_json::to_string(&(&view, me_speaking)).unwrap_or_default();
                 if json != last {
                     last = json;
@@ -558,18 +583,202 @@ impl Net {
         }
     }
 
-    pub fn send_chat(&self, text: String) -> ChatView {
-        let ts = now_ms();
-        for p in self.peers.read().unwrap().values() {
-            let _ = p.ctrl.send(Ctrl::Chat { text: text.clone(), ts });
+    // ---------- Чат и группы ----------
+
+    fn nick_of(&self, id: &PublicKey) -> String {
+        let r = self.roster.read().unwrap();
+        r.certs.iter().find(|c| &c.cert.node == id).map(|c| c.cert.nick.clone()).unwrap_or_else(|| "?".into())
+    }
+
+    fn view(&self, m: &SignedMsg) -> ChatView {
+        ChatView {
+            id: m.msg.id.clone(),
+            group: m.msg.group.clone(),
+            from: m.msg.author.to_string(),
+            nick: self.nick_of(&m.msg.author),
+            text: m.msg.text.clone(),
+            ts: m.msg.ts,
+            mine: m.msg.author == self.me(),
+            attachments: m.msg.attachments.clone(),
         }
-        ChatView { from: self.id(), nick: self.nick(), text, ts, mine: true }
+    }
+
+    /// Кто в группе. «Общий» = все принятые.
+    fn group_members(&self, gid: &str) -> Option<Vec<PublicKey>> {
+        let roster = self.roster.read().unwrap();
+        if gid == GENERAL {
+            return Some(roster.members().into_iter().map(|c| c.node).collect());
+        }
+        let g = self.store.group(gid)?;
+        Some(g.group.members.into_iter().filter(|m| roster.cert_of(m).is_some()).collect())
+    }
+    fn in_group(&self, gid: &str, who: &PublicKey) -> bool {
+        self.group_members(gid).is_some_and(|m| m.contains(who))
+    }
+
+    pub fn groups(&self) -> Vec<GroupView> {
+        let me = self.me();
+        let mut v = vec![GroupView {
+            id: GENERAL.into(),
+            name: "Общий".into(),
+            members: self.group_members(GENERAL).unwrap_or_default().iter().map(|m| m.to_string()).collect(),
+        }];
+        let mut others: Vec<GroupView> = self
+            .store
+            .groups()
+            .into_iter()
+            .filter(|g| g.group.members.contains(&me))
+            .map(|g| GroupView {
+                members: self.group_members(&g.group.id).unwrap_or_default().iter().map(|m| m.to_string()).collect(),
+                id: g.group.id,
+                name: g.group.name,
+            })
+            .collect();
+        others.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        v.extend(others);
+        v
+    }
+
+    fn parse_members(&self, ids: &[String]) -> Result<Vec<PublicKey>> {
+        let roster = self.roster.read().unwrap();
+        let mut out = vec![];
+        for id in ids {
+            let k: PublicKey = id.parse().map_err(|_| anyhow!("неверный ключ участника"))?;
+            if roster.cert_of(&k).is_none() {
+                bail!("позвать можно только тех, кого принял админ");
+            }
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn create_group(&self, name: &str, members: &[String]) -> Result<GroupView> {
+        let name: String = name.trim().chars().take(32).collect();
+        if name.is_empty() {
+            bail!("у группы должно быть название");
+        }
+        if self.my_cert().is_none() {
+            bail!("тебя ещё не приняли");
+        }
+        let me = self.me();
+        let mut list = self.parse_members(members)?;
+        if !list.contains(&me) {
+            list.insert(0, me);
+        }
+        let g = Group { id: chat::random_id(), name, created_by: me, members: list, rev: 1, editor: me };
+        self.publish_group(SignedGroup::new(self.endpoint.secret_key(), g.clone()));
+        Ok(self.groups().into_iter().find(|v| v.id == g.id).expect("группа только что создана"))
+    }
+
+    pub fn add_members(&self, gid: &str, members: &[String]) -> Result<()> {
+        let mut g = self.store.group(gid).ok_or_else(|| anyhow!("нет такой группы"))?.group;
+        if !g.members.contains(&self.me()) {
+            bail!("ты не в этой группе");
+        }
+        for m in self.parse_members(members)? {
+            if !g.members.contains(&m) {
+                g.members.push(m);
+            }
+        }
+        g.rev += 1;
+        g.editor = self.me();
+        self.publish_group(SignedGroup::new(self.endpoint.secret_key(), g));
+        Ok(())
+    }
+
+    fn publish_group(&self, g: SignedGroup) {
+        if self.store.accept_group(&g) {
+            self.share_group(&g, None);
+            self.emit("groups", self.groups());
+        }
+    }
+
+    fn share_group(&self, g: &SignedGroup, except: Option<&PublicKey>) {
+        for (id, p) in self.peers.read().unwrap().iter() {
+            if Some(id) != except && g.group.members.contains(id) {
+                let _ = p.ctrl.send(Ctrl::Group { g: g.clone() });
+            }
+        }
+    }
+
+    pub fn messages(&self, gid: &str) -> Vec<ChatView> {
+        if !self.in_group(gid, &self.me()) {
+            return vec![];
+        }
+        self.store.recent(gid, 300).iter().map(|m| self.view(m)).collect()
+    }
+
+    pub fn send_chat(&self, gid: &str, text: String, attachments: Vec<Attachment>) -> Result<ChatView> {
+        let text: String = text.trim().chars().take(chat::MAX_TEXT).collect();
+        if text.is_empty() && attachments.is_empty() {
+            bail!("пустое сообщение");
+        }
+        if !self.in_group(gid, &self.me()) {
+            bail!("ты не в этой группе");
+        }
+        let m = SignedMsg::new(
+            self.endpoint.secret_key(),
+            Msg { id: chat::random_id(), group: gid.into(), author: self.me(), ts: now_ms(), text, attachments },
+        );
+        self.store.insert(&m);
+        // Если сейчас никого нет в сети, сообщение лежит в базе и уйдёт при первой встрече.
+        self.relay_msg(&m, None);
+        Ok(self.view(&m))
+    }
+
+    fn relay_msg(&self, m: &SignedMsg, except: Option<&PublicKey>) {
+        let members = self.group_members(&m.msg.group).unwrap_or_default();
+        for (id, p) in self.peers.read().unwrap().iter() {
+            if Some(id) != except && *id != m.msg.author && members.contains(id) {
+                let _ = p.ctrl.send(Ctrl::Chat { m: m.clone() });
+            }
+        }
+    }
+
+    /// Пришло сообщение (напрямую или пересланное). Проверить, сохранить, показать, переслать.
+    fn accept_msg(&self, m: SignedMsg, from: &PublicKey) {
+        if !m.verify() || !self.in_group(&m.msg.group, &m.msg.author) || !self.in_group(&m.msg.group, &self.me()) {
+            return;
+        }
+        if self.store.insert(&m) {
+            self.emit("chat", self.view(&m));
+            self.relay_msg(&m, Some(from));
+        }
+    }
+
+    // ---------- Голос по группам ----------
+
+    pub fn voice_group(&self) -> Option<String> {
+        self.my_voice.read().unwrap().clone()
+    }
+
+    pub fn set_voice(&self, gid: Option<String>) -> Result<()> {
+        if let Some(g) = &gid {
+            if !self.in_group(g, &self.me()) {
+                bail!("ты не в этой группе");
+            }
+        }
+        *self.my_voice.write().unwrap() = gid.clone();
+        self.audio.set_in_voice(gid.is_some());
+        for p in self.peers.read().unwrap().values() {
+            let _ = p.ctrl.send(Ctrl::Presence { voice: gid.clone() });
+        }
+        Ok(())
+    }
+
+    fn same_voice(&self, p: &Peer) -> bool {
+        let mine = self.my_voice.read().unwrap();
+        mine.is_some() && *mine == p.voice
     }
 
     /// Голосовой пакет всем участникам. Вызывается из звукового потока, не блокирует.
     pub fn broadcast_voice(&self, packet: Bytes) {
         for p in self.peers.read().unwrap().values() {
-            let _ = p.conn.send_datagram(packet.clone());
+            if self.same_voice(p) {
+                let _ = p.conn.send_datagram(packet.clone());
+            }
         }
     }
 
@@ -586,6 +795,7 @@ impl Net {
                     speaking: self.audio.is_speaking(id.as_bytes()),
                     ping_ms: sel.as_ref().map(|x| x.rtt().as_millis() as u32),
                     relay: sel.map(|x| x.is_relay()).unwrap_or(true),
+                    voice: p.voice.clone(),
                 }
             })
             .collect();
@@ -791,19 +1001,24 @@ impl Net {
                 }
                 old.conn.close(0u32.into(), b"duplicate");
             }
-            peers.insert(id, Peer { nick: nick.clone(), conn: conn.clone(), ctrl: tx.clone() });
+            peers.insert(id, Peer { nick: nick.clone(), conn: conn.clone(), ctrl: tx.clone(), voice: None });
         }
         self.audio.add_peer(*id.as_bytes());
         let roster = self.roster.read().unwrap().clone();
         let _ = tx.send(Ctrl::Roster { roster });
+        let _ = tx.send(Ctrl::Presence { voice: self.voice_group() });
+        let _ = tx.send(Ctrl::Sync { have: self.store.have() });
         self.emit("members", self.members());
 
         // Приём голоса.
         let audio = self.audio.clone();
         let c2 = conn.clone();
+        let me2 = self.clone();
         let voice = tokio::spawn(async move {
             while let Ok(d) = c2.read_datagram().await {
-                if d.len() > 4 {
+                // Голос только от тех, кто в том же голосовом канале.
+                let ok = me2.peers.read().unwrap().get(&id).is_some_and(|p| me2.same_voice(p));
+                if ok && d.len() > 4 {
                     let seq = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
                     audio.push_packet(id.as_bytes(), seq, d.slice(4..));
                 }
@@ -815,10 +1030,34 @@ impl Net {
                 Ok(Ctrl::Roster { roster }) => {
                     self.update_roster(|r| r.merge(roster, &self.admin_pub));
                 }
-                Ok(Ctrl::Chat { text, ts }) => {
-                    let text: String = text.chars().take(4000).collect();
-                    let nick = self.peers.read().unwrap().get(&id).map(|p| p.nick.clone()).unwrap_or_default();
-                    self.emit("chat", ChatView { from: id.to_string(), nick, text, ts, mine: false });
+                Ok(Ctrl::Chat { m }) => self.accept_msg(m, &id),
+                Ok(Ctrl::Sync { have }) => {
+                    let msgs = self.store.missing_for(&have, |g| self.in_group(g, &id), 2000);
+                    let groups = self.store.groups().into_iter().filter(|g| g.group.members.contains(&id)).collect();
+                    let _ = tx.send(Ctrl::SyncData { msgs, groups });
+                }
+                Ok(Ctrl::SyncData { msgs, groups }) => {
+                    let mut changed = false;
+                    for g in groups {
+                        changed |= self.store.accept_group(&g);
+                    }
+                    if changed {
+                        self.emit("groups", self.groups());
+                    }
+                    for m in msgs {
+                        self.accept_msg(m, &id);
+                    }
+                }
+                Ok(Ctrl::Group { g }) => {
+                    if self.store.accept_group(&g) {
+                        self.share_group(&g, Some(&id));
+                        self.emit("groups", self.groups());
+                    }
+                }
+                Ok(Ctrl::Presence { voice }) => {
+                    if let Some(p) = self.peers.write().unwrap().get_mut(&id) {
+                        p.voice = voice.filter(|v| v.len() <= 64);
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => break,

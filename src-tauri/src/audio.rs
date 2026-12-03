@@ -162,6 +162,7 @@ struct Shared {
     muted: AtomicBool,
     deafened: AtomicBool,
     transmitting: AtomicBool,
+    in_voice: AtomicBool,
     noise: AtomicU8,
     test: Mutex<MicTest>,
     volumes: Mutex<HashMap<[u8; 32], f32>>,
@@ -207,7 +208,9 @@ impl MicChain {
     /// Обработать 20 мс. Вернёт голосовой пакет, если сейчас нужно передавать.
     fn process(&mut self, sh: &Shared, frame: &mut [f32]) -> Option<Bytes> {
         let voice_mode = sh.open_mic.load(Ordering::Relaxed);
-        let silent = sh.muted.load(Ordering::Relaxed) || sh.deafened.load(Ordering::Relaxed);
+        let silent = sh.muted.load(Ordering::Relaxed)
+            || sh.deafened.load(Ordering::Relaxed)
+            || !sh.in_voice.load(Ordering::Relaxed);
         let testing = sh.testing();
         let ptt = sh.ptt.load(Ordering::Relaxed);
         let noise = Noise::from_u8(sh.noise.load(Ordering::Relaxed));
@@ -307,6 +310,7 @@ impl Audio {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             transmitting: AtomicBool::new(false),
+            in_voice: AtomicBool::new(true),
             noise: AtomicU8::new(2),
             test: Mutex::new(MicTest::Idle),
             volumes: Mutex::new(HashMap::new()),
@@ -349,6 +353,10 @@ impl Audio {
     }
     pub fn set_deafened(&self, on: bool) {
         self.shared.deafened.store(on, Ordering::Relaxed);
+    }
+    /// Не в голосовом канале: микрофон не обрабатывается и никуда не уходит.
+    pub fn set_in_voice(&self, on: bool) {
+        self.shared.in_voice.store(on, Ordering::Relaxed);
     }
     pub fn set_noise(&self, n: Noise) {
         self.shared.noise.store(n as u8, Ordering::Relaxed);

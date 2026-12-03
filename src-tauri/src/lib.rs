@@ -1,13 +1,14 @@
 mod admin_pub;
 pub mod audio;
 pub mod auth;
+pub mod chat;
 pub mod net;
 mod ptt;
 
 use std::{path::PathBuf, sync::Arc};
 
 use audio::Audio;
-use net::{ChatView, MemberView, Net, RequestView, StateView};
+use net::{ChatView, GroupView, MemberView, Net, RequestView, StateView};
 use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -28,6 +29,13 @@ struct Settings {
     /// Громкость друзей для меня: ключ компа → 0.0..2.0
     #[serde(default)]
     volumes: std::collections::HashMap<String, f32>,
+    /// В голосе какой группы быть при запуске. По умолчанию «Общий».
+    #[serde(default = "default_voice")]
+    voice: Option<String>,
+}
+
+fn default_voice() -> Option<String> {
+    Some(chat::GENERAL.into())
 }
 
 struct Core {
@@ -60,6 +68,10 @@ impl Core {
                     .map_err(|e| format!("{e:#}"))?;
                 let n = net.clone();
                 self.audio.set_sink(Arc::new(move |pkt| n.broadcast_voice(pkt)));
+                let voice = self.settings.lock().unwrap().voice.clone();
+                if net.set_voice(voice).is_err() {
+                    let _ = net.set_voice(Some(chat::GENERAL.into()));
+                }
                 Ok(net)
             })
             .await
@@ -99,6 +111,7 @@ struct Me {
     open_mic: bool,
     noise: audio::Noise,
     volumes: std::collections::HashMap<String, f32>,
+    voice: Option<String>,
     input: Option<String>,
     output: Option<String>,
 }
@@ -107,7 +120,7 @@ struct Me {
 async fn get_me(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Me, String> {
     let net = core.net(&app).await?;
     let s = core.settings.lock().unwrap().clone();
-    Ok(Me { state: net.state(), open_mic: s.open_mic, noise: s.noise, volumes: s.volumes, input: s.input, output: s.output })
+    Ok(Me { state: net.state(), open_mic: s.open_mic, noise: s.noise, volumes: s.volumes, voice: net.voice_group(), input: s.input, output: s.output })
 }
 
 fn clean_nick(nick: &str) -> Result<String, String> {
@@ -176,12 +189,37 @@ async fn revoke(app: AppHandle, core: State<'_, Arc<Core>>, id: String) -> Resul
 }
 
 #[tauri::command]
-async fn send_chat(app: AppHandle, core: State<'_, Arc<Core>>, text: String) -> Result<ChatView, String> {
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err("пустое сообщение".into());
-    }
-    Ok(core.net(&app).await?.send_chat(text))
+async fn send_chat(app: AppHandle, core: State<'_, Arc<Core>>, group: String, text: String) -> Result<ChatView, String> {
+    core.net(&app).await?.send_chat(&group, text, vec![]).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_messages(app: AppHandle, core: State<'_, Arc<Core>>, group: String) -> Result<Vec<ChatView>, String> {
+    Ok(core.net(&app).await?.messages(&group))
+}
+
+#[tauri::command]
+async fn list_groups(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Vec<GroupView>, String> {
+    Ok(core.net(&app).await?.groups())
+}
+
+#[tauri::command]
+async fn create_group(app: AppHandle, core: State<'_, Arc<Core>>, name: String, members: Vec<String>) -> Result<GroupView, String> {
+    core.net(&app).await?.create_group(&name, &members).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_members(app: AppHandle, core: State<'_, Arc<Core>>, group: String, members: Vec<String>) -> Result<(), String> {
+    core.net(&app).await?.add_members(&group, &members).map_err(|e| e.to_string())
+}
+
+/// Войти в голос группы (или выйти: group = null).
+#[tauri::command]
+async fn set_voice_group(app: AppHandle, core: State<'_, Arc<Core>>, group: Option<String>) -> Result<(), String> {
+    core.net(&app).await?.set_voice(group.clone()).map_err(|e| e.to_string())?;
+    core.settings.lock().unwrap().voice = group;
+    core.save();
+    Ok(())
 }
 
 #[tauri::command]
@@ -382,6 +420,11 @@ pub fn run() {
             set_volume,
             read_theme_file,
             send_chat,
+            list_messages,
+            list_groups,
+            create_group,
+            add_members,
+            set_voice_group,
             list_devices,
             set_devices,
             set_voice
