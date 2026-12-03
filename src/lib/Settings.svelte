@@ -26,6 +26,7 @@
     openMic,
     onVoiceMode,
     onClose,
+    onSplash,
     say,
   }: {
     tab?: Tab;
@@ -34,6 +35,7 @@
     openMic: boolean;
     onVoiceMode: (open: boolean) => void;
     onClose: () => void;
+    onSplash: () => void;
     say: (m: string) => void;
   } = $props();
 
@@ -204,6 +206,12 @@
         <div class="range-head"><label for="bl">Размытие фона</label><span>{t.blur === 0 ? "Выкл" : t.blur + " px"}</span></div>
         <input id="bl" type="range" min="0" max="40" value={t.blur} oninput={(e) => update({ blur: +e.currentTarget.value })} />
         <div class="hint">Размытие нагружает видеокарту, только пока окно открыто. В игре окно Тумана закрывается целиком.</div>
+
+        <div class="label">Заставка при запуске</div>
+        <div class="row">
+          <label class="check grow"><input type="checkbox" checked={t.splash} onchange={(e) => update({ splash: e.currentTarget.checked })} /> Туман и логотип, около 3 секунд</label>
+          <button class="btn" onclick={onSplash}>Показать сейчас</button>
+        </div>
       {:else if tab === "style"}
         <div class="colors">
           {#each [["accent", "Акцент", currentAccent], ["panel", "Панели", t.panel ?? (theme.dark ? "#0E1317" : "#FAFBF9")], ["text", "Текст", t.text ?? (theme.dark ? "#F1F2EE" : "#172024")]] as [key, label, value]}

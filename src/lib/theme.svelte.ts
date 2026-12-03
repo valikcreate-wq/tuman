@@ -22,6 +22,8 @@ export type Theme = {
   /** Прозрачность панелей в процентах; null = как задумано для темы */
   transp: number | null;
   blur: number;
+  /** Заставка с туманом при запуске */
+  splash: boolean;
 };
 
 export const DEFAULT_THEME: Theme = {
@@ -35,6 +37,7 @@ export const DEFAULT_THEME: Theme = {
   radius: 20,
   transp: null,
   blur: 28,
+  splash: true,
 };
 
 export const BACKGROUNDS = [
@@ -85,6 +88,7 @@ export function sanitize(raw: unknown): Theme {
     radius: clamp(r.radius, 6, 28, 20),
     transp: r.transp == null ? null : clamp(r.transp, 0, 90, 38),
     blur: clamp(r.blur, 0, 40, 28),
+    splash: r.splash !== false,
   };
 }
 

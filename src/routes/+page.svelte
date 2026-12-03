@@ -6,6 +6,7 @@
   import JoinScreen from "$lib/JoinScreen.svelte";
   import AccessPanel from "$lib/AccessPanel.svelte";
   import Settings from "$lib/Settings.svelte";
+  import Splash from "$lib/Splash.svelte";
 
   type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean };
   type Chat = { from: string; nick: string; text: string; ts: number; mine: boolean };
@@ -43,6 +44,18 @@
 
 
   let showSettings = $state(false);
+  // Заставка при запуске (если не выключена в оформлении). ?demo=… её не показывает.
+  let showSplash = $state(
+    typeof localStorage !== "undefined" &&
+      !new URLSearchParams(location.search).has("demo") &&
+      (() => {
+        try {
+          return JSON.parse(localStorage.getItem("tuman-theme") || "{}").splash !== false;
+        } catch {
+          return true;
+        }
+      })(),
+  );
   // Громкость друзей для меня (0..2) и открытая карточка друга
   let volumes: Record<string, number> = $state({});
   let card: Peer | null = $state(null);
@@ -203,6 +216,9 @@
           <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
         </button>
         <div style="flex: 1"></div>
+        <button class="g-req" aria-label="Настройки" title="Настройки: оформление, звук, профиль" onclick={() => openSettings("bg")}>
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg>
+        </button>
         {#if me.admin}
         <button class="g-req" aria-label="Заявки на вход: {requests.length}" title="Заявки и доступ" onclick={() => (showAccess = true)}>
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
@@ -379,11 +395,14 @@
       {openMic}
       onVoiceMode={(v) => { openMic = v; applyVoice(); }}
       onClose={() => (showSettings = false)}
+      onSplash={() => { showSettings = false; showSplash = true; }}
       {say}
     />
   {/if}
 
   {#if toast}<div class="toast" role="status">{toast}</div>{/if}
+
+  {#if showSplash}<Splash onDone={() => (showSplash = false)} />{/if}
 </div>
 
 <style>
