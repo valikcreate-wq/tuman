@@ -103,6 +103,10 @@ async fn access_and_voice() {
     wait_for("неверный код отклонён", 15, || zheka.state().join.starts_with("denied")).await;
     assert!(mac.requests().is_empty());
 
+    // Ник админа занят: даже «вaлерa» с латинскими буквами не пройдёт, а код при этом не сгорает.
+    zheka.join("вaлерa".into(), &code).await.unwrap();
+    wait_for("занятый ник отклонён", 15, || zheka.state().join.contains("уже занят")).await;
+
     // Верный код: заявка появляется у админа.
     zheka.join("Жека".into(), &code).await.unwrap();
     wait_for("заявка у Валеры", 15, || mac.requests().len() == 1).await;
@@ -129,15 +133,19 @@ async fn access_and_voice() {
     wait_for("голос Валеры у Жеки", 5, || audio_z.debug_buffered(&id_bytes(&mac)) >= 25).await;
 
     // Админ сменил ник: Жека видит новый ник без переподключения.
-    mac.set_nick("Валерон".into());
+    assert!(mac.set_nick("ЖЕКА".into()).is_err(), "админ не может взять ник друга");
+    mac.set_nick("Валерон".into()).unwrap();
     mac.send_chat("я сменил ник".into());
     wait_for("новый ник админа у Жеки", 5, || has_event(&log_z, "chat", |v| v["nick"] == "Валерон")).await;
 
     // 5. Тот же код второй раз не работает.
+    // Чужой с ником «Жека» по новому коду: отказ сразу, до админа.
     let (ev_x, _) = sink();
     let stranger = Net::start(ev_x, temp_dir("stranger"), String::new(), Audio::new(), apub).await.unwrap();
+    stranger.join("Ж е к а".into(), &mac.create_invite().unwrap()).await.unwrap();
+    wait_for("чужой под ником Жеки отклонён", 15, || stranger.state().join.contains("уже занят")).await;
     stranger.join("Чужой".into(), &code).await.unwrap();
-    wait_for("использованный код отклонён", 15, || stranger.state().join.starts_with("denied")).await;
+    wait_for("использованный код отклонён", 15, || stranger.state().join.contains("устарел")).await;
 
     // 6. Жека перезапускает Туман: тот же ключ и пропуск, заходит сам.
     zheka.shutdown().await;
@@ -155,7 +163,7 @@ async fn access_and_voice() {
     let pc = Net::start(ev_pc, temp_dir("pc"), String::new(), Audio::new(), apub).await.unwrap();
     assert!(pc.import_admin(&admin_code, "не тот").is_err(), "неверный пароль");
     assert!(!pc.state().admin);
-    pc.set_nick("Валера ПК".into());
+    pc.set_nick("Валера ПК".into()).unwrap();
     pc.import_admin(&admin_code, "пароль-123").unwrap();
     assert!(pc.state().admin && pc.state().member);
     wait_for("ПК нашёл Mac и Жеку сам", 40, || pc.peer_count() == 2 && zheka.peer_count() == 2).await;

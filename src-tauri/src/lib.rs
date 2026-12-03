@@ -114,9 +114,9 @@ fn clean_nick(nick: &str) -> Result<String, String> {
 #[tauri::command]
 async fn set_nick(app: AppHandle, core: State<'_, Arc<Core>>, nick: String) -> Result<(), String> {
     let nick = clean_nick(&nick)?;
-    core.settings.lock().unwrap().nick = nick.clone();
+    core.net(&app).await?.set_nick(nick.clone()).map_err(|e| e.to_string())?;
+    core.settings.lock().unwrap().nick = nick;
     core.save();
-    core.net(&app).await?.set_nick(nick);
     Ok(())
 }
 
@@ -134,7 +134,7 @@ async fn import_admin(app: AppHandle, core: State<'_, Arc<Core>>, nick: String, 
     core.settings.lock().unwrap().nick = nick.clone();
     core.save();
     let net = core.net(&app).await?;
-    net.set_nick(nick);
+    net.set_nick(nick).map_err(|e| e.to_string())?;
     net.import_admin(&code, &password).map_err(|e| format!("{e:#}"))
 }
 

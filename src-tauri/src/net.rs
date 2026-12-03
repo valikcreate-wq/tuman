@@ -301,10 +301,17 @@ impl Net {
         self.update_roster(|r| r.add_cert(cert, &self.admin_pub));
     }
 
-    pub fn set_nick(&self, nick: String) {
+    pub fn set_nick(&self, nick: String) -> Result<()> {
+        if auth::nick_key(&nick).is_empty() {
+            bail!("в нике должна быть хотя бы одна буква или цифра");
+        }
+        if let Some(other) = self.roster.read().unwrap().nick_taken(&nick, &self.me()) {
+            bail!("ник «{other}» уже занят, выбери другой");
+        }
         *self.local_nick.write().unwrap() = nick;
         self.refresh_own_admin_cert();
         self.emit_state();
+        Ok(())
     }
 
     pub fn import_admin(&self, code: &str, password: &str) -> Result<()> {
@@ -357,6 +364,12 @@ impl Net {
     pub fn respond(&self, id: &str, accept: bool) -> Result<()> {
         let key = self.admin_key.read().unwrap().clone().ok_or_else(|| anyhow!("ты не админ"))?;
         let id: EndpointId = id.parse().map_err(|_| anyhow!("неверный ключ"))?;
+        if accept {
+            let nick = self.requests.lock().unwrap().get(&id).map(|r| r.nick.clone()).ok_or_else(|| anyhow!("заявка уже закрыта"))?;
+            if let Some(other) = self.roster.read().unwrap().nick_taken(&nick, &id) {
+                bail!("ник «{other}» уже занят. Отклони заявку, пусть друг выберет другой ник");
+            }
+        }
         let req = self.requests.lock().unwrap().remove(&id).ok_or_else(|| anyhow!("заявка уже закрыта"))?;
         {
             let mut inv = self.invites.lock().unwrap();
@@ -702,6 +715,24 @@ impl Net {
             let _ = tx.send(Ctrl::JoinDenied { reason: "код неверный или устарел, попроси новый".into() });
             tokio::time::sleep(Duration::from_millis(500)).await;
             bail!("неверный код");
+        }
+        if auth::nick_key(&nick).is_empty() {
+            let _ = tx.send(Ctrl::JoinDenied { reason: "в нике должна быть хотя бы одна буква или цифра".into() });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            bail!("пустой ник");
+        }
+        let taken = self.roster.read().unwrap().nick_taken(&nick, &id);
+        let pending_same = self
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(rid, r)| *rid != id && auth::nick_key(&r.nick) == auth::nick_key(&nick));
+        if let Some(other) = taken.or(pending_same.then(|| nick.clone())) {
+            // Код не сгорает: друг просто выберет другой ник и отправит заявку снова.
+            let _ = tx.send(Ctrl::JoinDenied { reason: format!("ник «{other}» уже занят, выбери другой") });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            bail!("ник занят");
         }
         tx.send(Ctrl::JoinPending)?;
         self.requests.lock().unwrap().insert(

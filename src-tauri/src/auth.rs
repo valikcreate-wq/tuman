@@ -30,6 +30,35 @@ fn random<const N: usize>() -> [u8; N] {
     b
 }
 
+// ---------- Ники ----------
+
+/// Ключ для сравнения ников: «Жека», «жека», «Жeка» (латинская e), «Ж е к а» и «Жёка»/«Жека»
+/// считаются одним ником, чтобы нельзя было притвориться другим.
+pub fn nick_key(nick: &str) -> String {
+    nick.chars()
+        .flat_map(|c| c.to_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| match c {
+            'ё' => 'е',
+            'a' => 'а',
+            'b' => 'в',
+            'c' => 'с',
+            'e' => 'е',
+            'h' => 'н',
+            'k' => 'к',
+            'm' => 'м',
+            'o' => 'о',
+            'p' => 'р',
+            't' => 'т',
+            'x' => 'х',
+            'y' => 'у',
+            '0' => 'о',
+            '3' => 'з',
+            other => other,
+        })
+        .collect()
+}
+
 // ---------- Пропуска и отзывы ----------
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -118,6 +147,15 @@ impl Roster {
             return None;
         }
         self.certs.iter().find(|c| &c.cert.node == node)
+    }
+
+    /// Если ник уже занят другим участником, вернёт его ник.
+    pub fn nick_taken(&self, nick: &str, except: &PublicKey) -> Option<String> {
+        let key = nick_key(nick);
+        self.members()
+            .into_iter()
+            .find(|c| &c.node != except && nick_key(&c.nick) == key)
+            .map(|c| c.nick.clone())
     }
 
     pub fn members(&self) -> Vec<&Cert> {
@@ -329,6 +367,16 @@ pub fn decode_invite(code: &str) -> Result<(PublicKey, [u8; 6])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookalike_nicks_collide() {
+        for n in ["Жека", "жека", "ЖЕКА", "Жeка", "Ж е к а", "Жека!", "Жёка"] {
+            assert_eq!(nick_key(n), nick_key("Жека"), "{n}");
+        }
+        assert_eq!(nick_key("Tимур"), nick_key("Тимур"));
+        assert_ne!(nick_key("Жека"), nick_key("Женя"));
+        assert!(nick_key("!!!").is_empty());
+    }
 
     #[test]
     fn certs_revocations_and_codes() {
