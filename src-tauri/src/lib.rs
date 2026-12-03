@@ -1,11 +1,13 @@
+mod admin_pub;
 pub mod audio;
+pub mod auth;
 pub mod net;
 mod ptt;
 
 use std::{path::PathBuf, sync::Arc};
 
 use audio::Audio;
-use net::{ChatView, Net};
+use net::{ChatView, MemberView, Net, RequestView, StateView};
 use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -47,7 +49,8 @@ impl Core {
                 let events: net::EventSink = Arc::new(move |name, payload| {
                     let _ = h.emit(name, payload);
                 });
-                let net = Net::start(events, self.data_dir.clone(), nick, self.audio.clone())
+                let admin_pub = admin_public().map_err(|e| e.to_string())?;
+                let net = Net::start(events, self.data_dir.clone(), nick, self.audio.clone(), admin_pub)
                     .await
                     .map_err(|e| format!("{e:#}"))?;
                 let n = net.clone();
@@ -57,6 +60,13 @@ impl Core {
             .await
             .cloned()
     }
+}
+
+/// Открытый ключ админа, вшитый в сборку.
+pub fn admin_public() -> anyhow::Result<iroh::PublicKey> {
+    admin_pub::ADMIN_PUBLIC_HEX
+        .parse()
+        .map_err(|_| anyhow::anyhow!("в сборке нет ключа админа: запусти cargo run --example make_admin"))
 }
 
 /// Папка данных: %APPDATA%\Tuman на Windows.
@@ -79,8 +89,8 @@ fn err(e: impl std::fmt::Display) -> String {
 
 #[derive(Serialize)]
 struct Me {
-    id: String,
-    nick: String,
+    #[serde(flatten)]
+    state: StateView,
     open_mic: bool,
     input: Option<String>,
     output: Option<String>,
@@ -90,20 +100,20 @@ struct Me {
 async fn get_me(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Me, String> {
     let net = core.net(&app).await?;
     let s = core.settings.lock().unwrap().clone();
-    Ok(Me { id: net.id(), nick: s.nick, open_mic: s.open_mic, input: s.input, output: s.output })
+    Ok(Me { state: net.state(), open_mic: s.open_mic, input: s.input, output: s.output })
 }
 
-#[tauri::command]
-async fn get_ticket(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<String, String> {
-    core.net(&app).await?.ticket().await.map_err(err)
-}
-
-#[tauri::command]
-async fn set_nick(app: AppHandle, core: State<'_, Arc<Core>>, nick: String) -> Result<(), String> {
+fn clean_nick(nick: &str) -> Result<String, String> {
     let nick = nick.trim().chars().take(24).collect::<String>();
     if nick.is_empty() {
         return Err("ник не может быть пустым".into());
     }
+    Ok(nick)
+}
+
+#[tauri::command]
+async fn set_nick(app: AppHandle, core: State<'_, Arc<Core>>, nick: String) -> Result<(), String> {
+    let nick = clean_nick(&nick)?;
     core.settings.lock().unwrap().nick = nick.clone();
     core.save();
     core.net(&app).await?.set_nick(nick);
@@ -111,8 +121,51 @@ async fn set_nick(app: AppHandle, core: State<'_, Arc<Core>>, nick: String) -> R
 }
 
 #[tauri::command]
-async fn connect(app: AppHandle, core: State<'_, Arc<Core>>, ticket: String) -> Result<(), String> {
-    core.net(&app).await?.connect(&ticket).await.map_err(|e| format!("{e:#}"))
+async fn join(app: AppHandle, core: State<'_, Arc<Core>>, nick: String, code: String) -> Result<(), String> {
+    let nick = clean_nick(&nick)?;
+    core.settings.lock().unwrap().nick = nick.clone();
+    core.save();
+    core.net(&app).await?.join(nick, &code).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn import_admin(app: AppHandle, core: State<'_, Arc<Core>>, nick: String, code: String, password: String) -> Result<(), String> {
+    let nick = clean_nick(&nick)?;
+    core.settings.lock().unwrap().nick = nick.clone();
+    core.save();
+    let net = core.net(&app).await?;
+    net.set_nick(nick);
+    net.import_admin(&code, &password).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn export_admin(app: AppHandle, core: State<'_, Arc<Core>>, password: String) -> Result<String, String> {
+    core.net(&app).await?.export_admin(&password).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn create_invite(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<String, String> {
+    core.net(&app).await?.create_invite().map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn list_requests(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Vec<RequestView>, String> {
+    Ok(core.net(&app).await?.requests())
+}
+
+#[tauri::command]
+async fn respond(app: AppHandle, core: State<'_, Arc<Core>>, id: String, accept: bool) -> Result<(), String> {
+    core.net(&app).await?.respond(&id, accept).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn list_members(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Vec<MemberView>, String> {
+    Ok(core.net(&app).await?.members())
+}
+
+#[tauri::command]
+async fn revoke(app: AppHandle, core: State<'_, Arc<Core>>, id: String) -> Result<(), String> {
+    core.net(&app).await?.revoke(&id).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -243,9 +296,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_me,
-            get_ticket,
             set_nick,
-            connect,
+            join,
+            import_admin,
+            export_admin,
+            create_invite,
+            list_requests,
+            respond,
+            list_members,
+            revoke,
             send_chat,
             list_devices,
             set_devices,

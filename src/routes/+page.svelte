@@ -3,10 +3,15 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import TitleBar from "$lib/TitleBar.svelte";
+  import JoinScreen from "$lib/JoinScreen.svelte";
+  import AccessPanel from "$lib/AccessPanel.svelte";
 
   type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean };
   type Chat = { from: string; nick: string; text: string; ts: number; mine: boolean };
   type Devices = { inputs: string[]; outputs: string[] };
+  type StateV = { id: string; nick: string; member: boolean; admin: boolean; join: string };
+  type Req = { id: string; nick: string; key: string; at: number };
+  type Member = { id: string; nick: string; admin: boolean; online: boolean; me: boolean };
 
   const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const palette = ["#5E7F73", "#6B6FA0", "#8A5E7A", "#4F7792", "#B9774A", "#7A8A4F", "#A0656B"];
@@ -16,10 +21,15 @@
     return palette[h % palette.length];
   }
 
-  let myId = $state("");
-  let nick = $state("");
+  let loaded = $state(false);
+  let me: StateV = $state({ id: "", nick: "", member: false, admin: false, join: "" });
+  const nick = $derived(me.nick);
   let nickDraft = $state("");
-  let needNick = $state(false);
+  // Комп админа без ника: спросить ник, тогда он сам себе выпишет пропуск.
+  const needNick = $derived(loaded && me.admin && !me.member);
+  let requests: Req[] = $state([]);
+  let members: Member[] = $state([]);
+  let showAccess = $state(false);
 
   let peers: Peer[] = $state([]);
   let meSpeaking = $state(false);
@@ -30,11 +40,6 @@
   let muted = $state(false);
   let deafened = $state(false);
 
-  let showInvite = $state(false);
-  let ticket = $state("");
-  let friendTicket = $state("");
-  let connecting = $state(false);
-  let copied = $state(false);
 
   let showAudio = $state(false);
   let devices: Devices = $state({ inputs: [], outputs: [] });
@@ -55,7 +60,27 @@
   }
 
   onMount(() => {
-    if (!inTauri) return;
+    if (!inTauri) {
+      // Просмотр экранов в обычном браузере: ?demo=join или ?demo=admin
+      const demo = new URLSearchParams(location.search).get("demo");
+      if (demo === "join") {
+        loaded = true;
+      } else if (demo === "admin") {
+        me = { id: "x", nick: "Валера", member: true, admin: true, join: "" };
+        requests = [
+          { id: "a", nick: "Алихан", key: "7F3A·C91E", at: Date.now() - 5 * 60000 },
+          { id: "n", nick: "Нурик", key: "B20D·44F7", at: Date.now() - 65 * 60000 },
+        ];
+        members = [
+          { id: "v", nick: "Валера", admin: true, online: true, me: true },
+          { id: "z", nick: "Жека", admin: false, online: true, me: false },
+          { id: "d", nick: "Дамир", admin: false, online: false, me: false },
+        ];
+        loaded = true;
+        showAccess = true;
+      }
+      return;
+    }
     const offs: Array<() => void> = [];
     listen<[Peer[], boolean]>("peers", (e) => {
       peers = e.payload[0];
@@ -66,61 +91,45 @@
       scrollDown();
     }).then((f) => offs.push(f));
     listen<string>("toast", (e) => say(e.payload)).then((f) => offs.push(f));
+    listen<StateV>("state", (e) => {
+      me = e.payload;
+      if (me.member) loadAccess();
+    }).then((f) => offs.push(f));
+    listen<Req[]>("requests", (e) => (requests = e.payload)).then((f) => offs.push(f));
+    listen<Member[]>("members", (e) => (members = e.payload)).then((f) => offs.push(f));
 
-    invoke<{ id: string; nick: string; open_mic: boolean; input: string | null; output: string | null }>("get_me")
-      .then((me) => {
-        myId = me.id;
-        nick = me.nick;
-        needNick = !me.nick;
-        openMic = me.open_mic;
-        inputDev = me.input ?? "";
-        outputDev = me.output ?? "";
+    invoke<StateV & { open_mic: boolean; input: string | null; output: string | null }>("get_me")
+      .then((m) => {
+        me = { id: m.id, nick: m.nick, member: m.member, admin: m.admin, join: m.join };
+        openMic = m.open_mic;
+        inputDev = m.input ?? "";
+        outputDev = m.output ?? "";
+        loaded = true;
+        if (m.member) loadAccess();
       })
       .catch((e) => say("Сеть не запустилась: " + e));
     return () => offs.forEach((f) => f());
   });
 
+  async function loadAccess() {
+    members = await invoke<Member[]>("list_members");
+    if (me.admin) requests = await invoke<Req[]>("list_requests");
+  }
+
   async function saveNick(e: SubmitEvent) {
     e.preventDefault();
     try {
       await invoke("set_nick", { nick: nickDraft });
-      nick = nickDraft.trim();
-      needNick = false;
+      nickDraft = "";
+      say("Ник сменён");
     } catch (err) {
       say(String(err));
     }
   }
 
-  async function openInvite() {
-    showInvite = true;
-    copied = false;
-    if (!ticket) {
-      try {
-        ticket = await invoke<string>("get_ticket");
-      } catch (err) {
-        say(String(err));
-      }
-    }
-  }
-
-  async function copyTicket() {
-    await navigator.clipboard.writeText(ticket);
-    copied = true;
-  }
-
-  async function connectFriend(e: SubmitEvent) {
-    e.preventDefault();
-    if (!friendTicket.trim()) return;
-    connecting = true;
-    try {
-      await invoke("connect", { ticket: friendTicket });
-      friendTicket = "";
-      showInvite = false;
-    } catch (err) {
-      say(String(err));
-    } finally {
-      connecting = false;
-    }
+  function openInvite() {
+    if (me.admin) showAccess = true;
+    else say("Коды приглашения даёт админ. Попроси его, и он пришлёт код другу.");
   }
 
   async function send(e: SubmitEvent) {
@@ -179,6 +188,9 @@
   <div class="shell">
     <TitleBar />
 
+    {#if loaded && !me.member && !me.admin}
+    <JoinScreen join={me.join} nick={me.nick} onError={say} />
+    {:else}
     <div class="cols">
       <nav aria-label="Группы" class="groups glass">
         <div class="g-wrap">
@@ -189,9 +201,12 @@
           <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
         </button>
         <div style="flex: 1"></div>
-        <button class="g-req" aria-label="Заявки на вход" title="Заявки появятся в шаге 6">
+        {#if me.admin}
+        <button class="g-req" aria-label="Заявки на вход: {requests.length}" title="Заявки и доступ" onclick={() => (showAccess = true)}>
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
+          {#if requests.length}<span class="badge acc">{requests.length}</span>{/if}
         </button>
+        {/if}
       </nav>
 
       <aside class="room glass">
@@ -307,13 +322,14 @@
         </form>
       </main>
     </div>
+    {/if}
   </div>
 
   {#if needNick}
     <div class="modal-bg">
       <form class="modal glass" onsubmit={saveNick}>
         <h2>Как тебя зовут?</h2>
-        <p>Этот ник увидят друзья.</p>
+        <p>Ты админ Тумана. Этот ник увидят друзья.</p>
         <!-- svelte-ignore a11y_autofocus -->
         <input class="field" bind:value={nickDraft} maxlength="24" placeholder="Ник" autofocus />
         <button class="primary" type="submit" disabled={!nickDraft.trim()}>Готово</button>
@@ -321,31 +337,22 @@
     </div>
   {/if}
 
-  {#if showInvite}
-    <div class="modal-bg" role="presentation" onclick={(e) => e.target === e.currentTarget && (showInvite = false)}>
-      <div class="modal glass wide">
-        <h2>Позвать друга</h2>
-        <p>Отправь другу свой код (например, в Телеграм). Он вставит его у себя и нажмёт «Подключиться». Или вставь его код сюда.</p>
-        <div class="label">Твой код</div>
-        <div class="ticket">{ticket || "Получаю адрес..."}</div>
-        <button class="primary" onclick={copyTicket} disabled={!ticket}>{copied ? "Скопировано" : "Скопировать код"}</button>
-
-        <form onsubmit={connectFriend}>
-          <div class="label">Код друга</div>
-          <textarea class="field code" bind:value={friendTicket} placeholder="TUMAN1-..." rows="3"></textarea>
-          <button class="primary" type="submit" disabled={connecting || !friendTicket.trim()}>
-            {connecting ? "Подключаюсь..." : "Подключиться"}
-          </button>
-        </form>
-        <button class="ghost" onclick={() => (showInvite = false)}>Закрыть</button>
-      </div>
-    </div>
+  {#if showAccess && me.admin}
+    <AccessPanel {requests} {members} onClose={() => (showAccess = false)} onError={say} />
   {/if}
 
   {#if showAudio}
     <div class="modal-bg" role="presentation" onclick={(e) => e.target === e.currentTarget && (showAudio = false)}>
       <div class="modal glass wide">
-        <h2>Звук</h2>
+        <h2>Профиль и звук</h2>
+        {#if me.admin}
+          <form class="nick-row" onsubmit={saveNick}>
+            <input class="field" bind:value={nickDraft} maxlength="24" placeholder={nick} aria-label="Ник" />
+            <button class="primary small" type="submit" disabled={!nickDraft.trim() || nickDraft.trim() === nick}>Сменить ник</button>
+          </form>
+        {:else}
+          <p>Ник: {nick}. Сменить его может админ.</p>
+        {/if}
         <label class="label" for="in-dev">Микрофон</label>
         <select id="in-dev" class="field" bind:value={inputDev} onchange={applyDevices}>
           <option value="">Как в системе</option>
@@ -895,6 +902,18 @@
   .primary:disabled {
     opacity: 0.5;
     cursor: default;
+  }
+  .nick-row {
+    display: flex;
+    gap: 8px;
+  }
+  .nick-row .field {
+    flex: 1;
+    min-width: 0;
+  }
+  .primary.small {
+    height: auto;
+    padding: 0 14px;
   }
   .ghost {
     height: 40px;
