@@ -20,32 +20,31 @@
   --ring-gap: #0e1317;
   --bg-image: url("/backgrounds/bg1-skaly.jpg");
 
-  font-family: "Manrope Variable", system-ui, sans-serif;
+  --font: "Manrope Variable", system-ui, sans-serif;
+  font-family: var(--font);
   color: var(--text);
   background: var(--sky);
   -webkit-font-smoothing: antialiased;
 }
 
-/* Тема «Как в Windows»: WebView сам сообщает системную тему. */
-@media (prefers-color-scheme: light) {
-  :root {
-    --accent: #b4691f;
-    --on-accent: #fff8ef;
-    --sky: #dfe5e6;
-    --tint: linear-gradient(180deg, rgba(255, 255, 255, 0.25), rgba(255, 255, 255, 0.05));
-    --glass: rgba(250, 251, 249, 0.72);
-    --panel: rgba(20, 30, 34, 0.05);
-    --line: rgba(20, 30, 34, 0.1);
-    --line2: rgba(20, 30, 34, 0.25);
-    --text: #172024;
-    --text2: #2c363a;
-    --muted: #55636a;
-    --ok: #2e8a55;
-    --danger: #b8442f;
-    --row-active: rgba(20, 30, 34, 0.06);
-    --ring-gap: #f4f6f4;
-    --bg-image: url("/backgrounds/bg5-derevo.jpg");
-  }
+/* Светлая тема. Какую включить, решает theme.ts (в том числе «Как в системе»). */
+:root[data-theme="light"] {
+  --accent: #b4691f;
+  --on-accent: #fff8ef;
+  --sky: #dfe5e6;
+  --tint: linear-gradient(180deg, rgba(255, 255, 255, 0.25), rgba(255, 255, 255, 0.05));
+  --glass: rgba(250, 251, 249, 0.72);
+  --panel: rgba(20, 30, 34, 0.05);
+  --line: rgba(20, 30, 34, 0.1);
+  --line2: rgba(20, 30, 34, 0.25);
+  --text: #172024;
+  --text2: #2c363a;
+  --muted: #55636a;
+  --ok: #2e8a55;
+  --danger: #b8442f;
+  --row-active: rgba(20, 30, 34, 0.06);
+  --ring-gap: #f4f6f4;
+  --bg-image: url("/backgrounds/bg5-derevo.jpg");
 }
 
 html,

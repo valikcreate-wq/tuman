@@ -5,6 +5,7 @@
   import TitleBar from "$lib/TitleBar.svelte";
   import JoinScreen from "$lib/JoinScreen.svelte";
   import AccessPanel from "$lib/AccessPanel.svelte";
+  import Settings from "$lib/Settings.svelte";
 
   type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean };
   type Chat = { from: string; nick: string; text: string; ts: number; mine: boolean };
@@ -41,10 +42,12 @@
   let deafened = $state(false);
 
 
-  let showAudio = $state(false);
-  let devices: Devices = $state({ inputs: [], outputs: [] });
-  let inputDev = $state("");
-  let outputDev = $state("");
+  let showSettings = $state(false);
+  let settingsTab: "bg" | "style" | "audio" = $state("bg");
+  function openSettings(tab: "bg" | "style" | "audio") {
+    settingsTab = tab;
+    showSettings = true;
+  }
 
   let toast = $state("");
   let toastTimer: ReturnType<typeof setTimeout>;
@@ -102,8 +105,6 @@
       .then((m) => {
         me = { id: m.id, nick: m.nick, member: m.member, admin: m.admin, join: m.join };
         openMic = m.open_mic;
-        inputDev = m.input ?? "";
-        outputDev = m.output ?? "";
         loaded = true;
         if (m.member) loadAccess();
       })
@@ -159,18 +160,7 @@
     applyVoice();
   }
 
-  async function openAudio() {
-    showAudio = true;
-    devices = await invoke<Devices>("list_devices");
-  }
-  async function applyDevices() {
-    try {
-      await invoke("set_devices", { input: inputDev || null, output: outputDev || null });
-      say("Устройства переключены");
-    } catch (err) {
-      say(String(err));
-    }
-  }
+
 
   function time(ts: number) {
     return new Date(ts).toTimeString().slice(0, 5);
@@ -256,7 +246,7 @@
 
         <div class="me">
           <div class="me-ava">{(nick || "?")[0]}</div>
-          <button class="m-text me-open" onclick={openAudio} title="Настройки звука">
+          <button class="m-text me-open" onclick={() => openSettings("audio")} title="Звук и профиль">
             <div class="me-name">{nick || "Я"}</div>
             <div class="me-sub">{modeText}</div>
           </button>
@@ -266,7 +256,10 @@
           <button class="icon-btn" class:off={deafened} aria-label={deafened ? "Включить звук" : "Выключить звук"} aria-pressed={deafened} onclick={toggleDeaf}>
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 14v-2a9 9 0 0 1 18 0v2"></path><rect x="3" y="14" width="5" height="7" rx="2"></rect><rect x="16" y="14" width="5" height="7" rx="2"></rect></svg>
           </button>
-          <button class="icon-btn hang" aria-label="Настройки звука" title="Настройки звука" onclick={openAudio} style="display:none">
+          <button class="icon-btn" aria-label="Оформление" title="Оформление" onclick={() => openSettings("bg")}>
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22a10 10 0 1 1 10-10c0 2.8-2.2 4-4 4h-2.2a2 2 0 0 0-1.4 3.4A1.5 1.5 0 0 1 12 22z"></path><circle cx="7.5" cy="10.5" r="1.3"></circle><circle cx="12" cy="7" r="1.3"></circle><circle cx="16.5" cy="10.5" r="1.3"></circle></svg>
+          </button>
+          <button class="icon-btn hang" aria-label="Выйти" style="display:none">
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.9v3a2 2 0 0 1-2.2 2A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z" transform="rotate(135 12 12)"></path></svg>
           </button>
         </div>
@@ -341,36 +334,16 @@
     <AccessPanel {requests} {members} onClose={() => (showAccess = false)} onError={say} />
   {/if}
 
-  {#if showAudio}
-    <div class="modal-bg" role="presentation" onclick={(e) => e.target === e.currentTarget && (showAudio = false)}>
-      <div class="modal glass wide">
-        <h2>Профиль и звук</h2>
-        {#if me.admin}
-          <form class="nick-row" onsubmit={saveNick}>
-            <input class="field" bind:value={nickDraft} maxlength="24" placeholder={nick} aria-label="Ник" />
-            <button class="primary small" type="submit" disabled={!nickDraft.trim() || nickDraft.trim() === nick}>Сменить ник</button>
-          </form>
-        {:else}
-          <p>Ник: {nick}. Сменить его может админ.</p>
-        {/if}
-        <label class="label" for="in-dev">Микрофон</label>
-        <select id="in-dev" class="field" bind:value={inputDev} onchange={applyDevices}>
-          <option value="">Как в системе</option>
-          {#each devices.inputs as d}<option value={d}>{d}</option>{/each}
-        </select>
-        <label class="label" for="out-dev">Наушники или колонки</label>
-        <select id="out-dev" class="field" bind:value={outputDev} onchange={applyDevices}>
-          <option value="">Как в системе</option>
-          {#each devices.outputs as d}<option value={d}>{d}</option>{/each}
-        </select>
-        <div class="label">Режим микрофона</div>
-        <div class="seg">
-          <button class:on={!openMic} onclick={() => { openMic = false; applyVoice(); }}>Push-to-talk (V)</button>
-          <button class:on={openMic} onclick={() => { openMic = true; applyVoice(); }}>Всегда включён</button>
-        </div>
-        <button class="ghost" onclick={() => (showAudio = false)}>Закрыть</button>
-      </div>
-    </div>
+  {#if showSettings}
+    <Settings
+      bind:tab={settingsTab}
+      admin={me.admin}
+      {nick}
+      {openMic}
+      onVoiceMode={(v) => { openMic = v; applyVoice(); }}
+      onClose={() => (showSettings = false)}
+      {say}
+    />
   {/if}
 
   {#if toast}<div class="toast" role="status">{toast}</div>{/if}
@@ -732,19 +705,6 @@
     color: var(--text2);
     overflow-wrap: anywhere;
   }
-  .media {
-    margin-top: 8px;
-    width: 240px;
-    height: 124px;
-    border-radius: 14px;
-    border: 1px solid var(--line);
-    background: var(--panel);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 12px;
-    color: var(--muted);
-  }
   .composer-wrap {
     padding: 0 20px 20px;
   }
@@ -832,14 +792,6 @@
     gap: 10px;
     background: var(--glass);
   }
-  .modal.wide {
-    width: 460px;
-  }
-  .modal form {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
   h2 {
     margin: 0;
     font-size: 22px;
@@ -849,14 +801,6 @@
     margin: 0 0 6px;
     font-size: 13px;
     line-height: 1.5;
-    color: var(--muted);
-  }
-  .label {
-    margin-top: 8px;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
     color: var(--muted);
   }
   .field {
@@ -871,25 +815,6 @@
   .field:focus {
     border-color: var(--accent);
   }
-  select.field option {
-    color: #111;
-  }
-  .field.code,
-  .ticket {
-    font-family: ui-monospace, monospace;
-    font-size: 11px;
-    word-break: break-all;
-    resize: none;
-  }
-  .ticket {
-    max-height: 72px;
-    overflow: auto;
-    padding: 12px 14px;
-    border-radius: 12px;
-    background: var(--panel);
-    color: var(--text2);
-    user-select: all;
-  }
   .primary {
     height: 44px;
     border-radius: 12px;
@@ -902,48 +827,6 @@
   .primary:disabled {
     opacity: 0.5;
     cursor: default;
-  }
-  .nick-row {
-    display: flex;
-    gap: 8px;
-  }
-  .nick-row .field {
-    flex: 1;
-    min-width: 0;
-  }
-  .primary.small {
-    height: auto;
-    padding: 0 14px;
-  }
-  .ghost {
-    height: 40px;
-    margin-top: 4px;
-    border-radius: 12px;
-    border: 0;
-    background: transparent;
-    color: var(--muted);
-    font-weight: 700;
-  }
-  .seg {
-    display: flex;
-    gap: 6px;
-    padding: 4px;
-    border-radius: 12px;
-    background: var(--panel);
-  }
-  .seg button {
-    flex: 1;
-    height: 36px;
-    border: 0;
-    border-radius: 9px;
-    background: transparent;
-    color: var(--muted);
-    font-weight: 700;
-    font-size: 13px;
-  }
-  .seg button.on {
-    background: var(--accent);
-    color: var(--on-accent);
   }
   .toast {
     position: absolute;

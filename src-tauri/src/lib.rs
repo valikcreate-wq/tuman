@@ -206,6 +206,34 @@ fn set_voice(core: State<'_, Arc<Core>>, open_mic: bool, muted: bool, deafened: 
     core.save();
 }
 
+const THEME_MAX: u64 = 30 * 1024 * 1024;
+
+fn theme_path(path: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(path);
+    if p.extension().and_then(|e| e.to_str()) != Some("tuman-theme") {
+        return Err("файл темы должен называться *.tuman-theme".into());
+    }
+    Ok(p)
+}
+
+/// Сохранить тему в файл, выбранный в системном окне.
+#[tauri::command]
+fn write_theme_file(path: String, contents: String) -> Result<(), String> {
+    if contents.len() as u64 > THEME_MAX {
+        return Err("тема слишком большая".into());
+    }
+    std::fs::write(theme_path(&path)?, contents).map_err(err)
+}
+
+#[tauri::command]
+fn read_theme_file(path: String) -> Result<String, String> {
+    let p = theme_path(&path)?;
+    if std::fs::metadata(&p).map_err(err)?.len() > THEME_MAX {
+        return Err("файл темы слишком большой".into());
+    }
+    std::fs::read_to_string(p).map_err(|_| "не удалось прочитать файл темы".to_string())
+}
+
 /// Показать главное окно (из трея).
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -248,6 +276,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = data_dir(&handle);
@@ -305,6 +334,8 @@ pub fn run() {
             respond,
             list_members,
             revoke,
+            write_theme_file,
+            read_theme_file,
             send_chat,
             list_devices,
             set_devices,

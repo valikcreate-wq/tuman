@@ -5,7 +5,8 @@
   let { join = "", nick: initialNick = "", onError }: { join?: string; nick?: string; onError: (m: string) => void } = $props();
 
   let mode: "join" | "admin" = $state("join");
-  let nick = $state(initialNick);
+  // svelte-ignore state_referenced_locally
+  let nick = $state(initialNick); // ник берём один раз, дальше его правит человек
   let code = $state("");
   let password = $state("");
   let busy = $state(false);
