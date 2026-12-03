@@ -17,7 +17,8 @@
           "x": 18,
           "y": 20
         },
-        "backgroundColor": "#0b1014"
+        "backgroundColor": "#0b1014",
+        "dragDropEnabled": false
       }
     ]
   }

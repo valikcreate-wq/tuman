@@ -1,6 +1,7 @@
 mod admin_pub;
 pub mod audio;
 pub mod auth;
+pub mod blobs;
 pub mod chat;
 pub mod game;
 pub mod net;
@@ -217,6 +218,64 @@ async fn revoke(app: AppHandle, core: State<'_, Arc<Core>>, id: String) -> Resul
 #[tauri::command]
 async fn send_chat(app: AppHandle, core: State<'_, Arc<Core>>, group: String, text: String) -> Result<ChatView, String> {
     core.net(&app).await?.send_chat(&group, text, vec![]).map_err(|e| e.to_string())
+}
+
+fn header(req: &tauri::ipc::Request<'_>, name: &str) -> String {
+    let raw = req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    urlencoding_decode(raw)
+}
+
+/// Имена файлов приходят в заголовках закодированными (там только латиница).
+fn urlencoding_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Отправить файл или картинку. Тело запроса: сами байты (без JSON, так быстрее).
+#[tauri::command]
+async fn send_file(app: AppHandle, core: State<'_, Arc<Core>>, request: tauri::ipc::Request<'_>) -> Result<ChatView, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("файл не дошёл".into());
+    };
+    let group = header(&request, "x-group");
+    let name = header(&request, "x-name");
+    let mime = header(&request, "x-mime");
+    let text = header(&request, "x-text");
+    core.net(&app).await?.send_file(&group, text, &name, &mime, bytes).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_gif(app: AppHandle, core: State<'_, Arc<Core>>, group: String, url: String, name: String) -> Result<ChatView, String> {
+    core.net(&app).await?.send_gif(&group, &url, &name).map_err(|e| e.to_string())
+}
+
+/// Байты файла для показа (картинка) или сохранения.
+#[tauri::command]
+async fn get_blob(app: AppHandle, core: State<'_, Arc<Core>>, hash: String, group: String, author: Option<String>) -> Result<tauri::ipc::Response, String> {
+    let author = author.and_then(|a| a.parse().ok());
+    let bytes = core.net(&app).await?.fetch_blob(&hash, &group, author).await.map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Сохранить файл из чата туда, куда выбрал человек в системном окне.
+#[tauri::command]
+async fn save_blob(app: AppHandle, core: State<'_, Arc<Core>>, hash: String, group: String, author: Option<String>, path: String) -> Result<(), String> {
+    let author = author.and_then(|a| a.parse().ok());
+    let bytes = core.net(&app).await?.fetch_blob(&hash, &group, author).await.map_err(|e| e.to_string())?;
+    std::fs::write(path, bytes).map_err(err)
 }
 
 #[tauri::command]
@@ -562,6 +621,10 @@ pub fn run() {
             read_theme_file,
             send_chat,
             list_messages,
+            send_file,
+            send_gif,
+            get_blob,
+            save_blob,
             list_groups,
             create_group,
             add_members,

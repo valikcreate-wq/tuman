@@ -190,6 +190,24 @@ async fn access_and_voice() {
     assert!(!has_event(&log_z2, "chat", |v| v["text"] == "только для своих"), "Жеке не пришло");
     assert!(zheka.send_chat(&cs.id, "пусти".into(), vec![]).is_err(), "Жека не может писать в чужую группу");
 
+    // Файлы: картинка в закрытой группе доходит до своих и не отдаётся чужим.
+    let pic: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let sent = pc.send_file(&cs.id, "скрин".into(), "скрин.png", "image/png", &pic).unwrap();
+    let hash = sent.attachments[0].hash.clone();
+    wait_for("Валера получил сообщение с картинкой", 10, || mac.messages(&cs.id).iter().any(|m| m.attachments.iter().any(|a| a.hash == hash))).await;
+    let got = mac.fetch_blob(&hash, &cs.id, Some(pc.me())).await.unwrap();
+    assert_eq!(got, pic, "картинка дошла целой");
+    assert!(zheka.fetch_blob(&hash, &cs.id, Some(pc.me())).await.is_err(), "Жеке файл из чужой группы не отдают");
+    // Файл в «Общем»: Жека скачивает у автора.
+    let doc = b"demo file".to_vec();
+    let s2 = mac.send_file(GENERAL, String::new(), "readme.txt", "text/plain", &doc).unwrap();
+    let h2 = s2.attachments[0].hash.clone();
+    wait_for("Жека видит файл в общем", 10, || zheka.messages(GENERAL).iter().any(|m| m.attachments.iter().any(|a| a.hash == h2))).await;
+    assert_eq!(zheka.fetch_blob(&h2, GENERAL, Some(mac.me())).await.unwrap(), doc);
+    // Гифки только из Tenor.
+    assert!(mac.send_gif(GENERAL, "https://evil.example/track.gif", "x").is_err());
+    assert!(mac.send_gif(GENERAL, "https://media.tenor.com/abc/x.gif", "кот").is_ok());
+
     // Голос по каналам: ПК не в голосе, ему голос Валеры не идёт; Жека в «Общем» слышит.
     pc.set_voice(None).unwrap();
     zheka.set_voice(Some(GENERAL.into())).unwrap();

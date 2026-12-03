@@ -31,6 +31,7 @@ use crate::{
     audio::Audio,
     auth::{self, Cert, Invites, Revocation, Roster, SignedCert, SignedRevocation},
     chat::{self, Attachment, Group, Msg, SignedGroup, SignedMsg, Store, GENERAL},
+    blobs::{self, Blobs},
     game::Playing,
 };
 
@@ -155,6 +156,7 @@ pub struct Net {
     store: Store,
     my_voice: RwLock<Option<String>>,
     playing: RwLock<Option<Playing>>,
+    blobs: Blobs,
     audio: Arc<Audio>,
     events: EventSink,
 }
@@ -204,6 +206,7 @@ impl Net {
             store,
             my_voice: RwLock::new(None),
             playing: RwLock::new(None),
+            blobs: Blobs::new(&dir),
             endpoint,
             admin_key: RwLock::new(auth::load_admin_key(&dir, &admin_pub)),
             roster: RwLock::new(Roster::load(&dir, &admin_pub)),
@@ -751,10 +754,105 @@ impl Net {
         if !m.verify() || !self.in_group(&m.msg.group, &m.msg.author) || !self.in_group(&m.msg.group, &self.me()) {
             return;
         }
+        let atts_ok = m.msg.attachments.iter().all(|a| {
+            a.url.as_deref().is_none_or(allowed_gif_url) && a.size <= blobs::MAX_FILE && (a.url.is_some() || a.hash.len() == 64)
+        });
+        if !atts_ok {
+            return;
+        }
         if self.store.insert(&m) {
             self.emit("chat", self.view(&m));
             self.relay_msg(&m, Some(from));
         }
+    }
+
+    // ---------- Файлы ----------
+
+    /// Сохранить свой файл и отправить сообщение с ним.
+    pub fn send_file(&self, gid: &str, text: String, name: &str, mime: &str, bytes: &[u8]) -> Result<ChatView> {
+        let hash = self.blobs.put(bytes)?;
+        let kind = if mime == "image/gif" {
+            "gif"
+        } else if mime.starts_with("image/") {
+            "image"
+        } else {
+            "file"
+        };
+        let att = Attachment {
+            kind: kind.into(),
+            name: name.chars().take(120).collect(),
+            mime: mime.chars().take(80).collect(),
+            size: bytes.len() as u64,
+            hash,
+            url: None,
+        };
+        self.send_chat(gid, text, vec![att])
+    }
+
+    /// Гифка из поиска: отправляется только ссылка, картинку каждый грузит сам при открытом чате.
+    pub fn send_gif(&self, gid: &str, url: &str, name: &str) -> Result<ChatView> {
+        if !allowed_gif_url(url) {
+            bail!("гифки можно отправлять только из поиска Tenor");
+        }
+        let att = Attachment {
+            kind: "gif".into(),
+            name: name.chars().take(120).collect(),
+            mime: "image/gif".into(),
+            size: 0,
+            hash: String::new(),
+            url: Some(url.into()),
+        };
+        self.send_chat(gid, String::new(), vec![att])
+    }
+
+    /// Достать файл: с диска, а если его нет, у автора или у любого участника группы.
+    pub async fn fetch_blob(&self, hash: &str, gid: &str, author: Option<PublicKey>) -> Result<Vec<u8>> {
+        if let Some(b) = self.blobs.get(hash) {
+            return Ok(b);
+        }
+        if !self.store.references(gid, hash) {
+            bail!("такого файла нет в этом чате");
+        }
+        let mut order: Vec<Connection> = vec![];
+        {
+            let peers = self.peers.read().unwrap();
+            if let Some(a) = author.and_then(|a| peers.get(&a)) {
+                order.push(a.conn.clone());
+            }
+            let members = self.group_members(gid).unwrap_or_default();
+            for (id, p) in peers.iter() {
+                if Some(*id) != author && members.contains(id) {
+                    order.push(p.conn.clone());
+                }
+            }
+        }
+        for conn in order {
+            match tokio::time::timeout(Duration::from_secs(120), request_blob(&conn, hash, gid)).await {
+                Ok(Ok(bytes)) => {
+                    self.blobs.put_verified(hash, &bytes)?;
+                    return Ok(bytes);
+                }
+                _ => continue,
+            }
+        }
+        bail!("файл сейчас не у кого взять: автор и остальные не в сети")
+    }
+
+    /// Кто-то просит файл. Отдаём, только если он в группе, где этот файл отправили.
+    async fn serve_blob(&self, from: PublicKey, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+        let req = recv.read_to_end(256).await?;
+        let (hash, gid): (String, String) = serde_json::from_slice(&req)?;
+        let ok = self.in_group(&gid, &from) && self.store.references(&gid, &hash);
+        match self.blobs.get(&hash).filter(|_| ok) {
+            Some(bytes) => {
+                send.write_all(&(bytes.len() as u64).to_be_bytes()).await?;
+                send.write_all(&bytes).await?;
+            }
+            None => send.write_all(&0u64.to_be_bytes()).await?,
+        }
+        send.finish()?;
+        let _ = send.stopped().await;
+        Ok(())
     }
 
     // ---------- Голос по группам ----------
@@ -1052,6 +1150,18 @@ impl Net {
             }
         });
 
+        // Запросы файлов приходят отдельными потоками.
+        let me3 = self.clone();
+        let c3 = conn.clone();
+        let files = tokio::spawn(async move {
+            while let Ok((send, recv)) = c3.accept_bi().await {
+                let n = me3.clone();
+                tokio::spawn(async move {
+                    let _ = n.serve_blob(id, send, recv).await;
+                });
+            }
+        });
+
         loop {
             match read_frame(recv).await {
                 Ok(Ctrl::Roster { roster }) => {
@@ -1093,6 +1203,7 @@ impl Net {
         }
 
         voice.abort();
+        files.abort();
         let still_ours = {
             let mut peers = self.peers.write().unwrap();
             match peers.get(&id) {
@@ -1110,6 +1221,31 @@ impl Net {
         }
         Ok(())
     }
+}
+
+/// Ссылки на гифки принимаем только с серверов Tenor: иначе по ссылке можно было бы следить за друзьями.
+pub fn allowed_gif_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let host = rest.split('/').next().unwrap_or("");
+    url.len() < 500 && (host == "media.tenor.com" || host.ends_with(".tenor.com") || host == "tenor.com")
+}
+
+async fn request_blob(conn: &Connection, hash: &str, gid: &str) -> Result<Vec<u8>> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.write_all(&serde_json::to_vec(&(hash, gid))?).await?;
+    send.finish()?;
+    let mut len = [0u8; 8];
+    recv.read_exact(&mut len).await?;
+    let len = u64::from_be_bytes(len);
+    if len == 0 {
+        bail!("у этого участника файла нет");
+    }
+    if len > blobs::MAX_FILE {
+        bail!("слишком большой файл");
+    }
+    let mut buf = vec![0u8; len as usize];
+    recv.read_exact(&mut buf).await?;
+    Ok(buf)
 }
 
 async fn write_frame(send: &mut SendStream, msg: &Ctrl) -> Result<()> {

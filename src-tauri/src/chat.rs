@@ -194,6 +194,22 @@ impl Store {
         out
     }
 
+    /// Есть ли в группе сообщение с этим файлом (кому можно отдавать файл).
+    pub fn references(&self, group: &str, hash: &str) -> bool {
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT 1 FROM messages WHERE grp = ?1 AND json LIKE ?2 LIMIT 1",
+                params![group, format!("%{hash}%")],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
     pub fn group(&self, id: &str) -> Option<SignedGroup> {
         self.db
             .lock()

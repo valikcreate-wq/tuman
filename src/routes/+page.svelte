@@ -8,6 +8,8 @@
   import Settings from "$lib/Settings.svelte";
   import Splash from "$lib/Splash.svelte";
   import Updater from "$lib/Updater.svelte";
+  import AttachmentView from "$lib/Attachment.svelte";
+  import GifPicker from "$lib/GifPicker.svelte";
 
   type Playing = { name: string; since: number };
   type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean; voice: string | null; game?: Playing | null };
@@ -16,7 +18,8 @@
     const min = Math.max(0, Math.round((Date.now() - g.since) / 60000));
     return `В игре · ${g.name} · ${min < 60 ? min + " мин" : Math.floor(min / 60) + " ч " + (min % 60) + " мин"}`;
   }
-  type Chat = { id: string; group: string; from: string; nick: string; text: string; ts: number; mine: boolean };
+  type Att = { kind: string; name: string; mime: string; size: number; hash: string; url?: string | null };
+  type Chat = { id: string; group: string; from: string; nick: string; text: string; ts: number; mine: boolean; attachments?: Att[] };
   type Group = { id: string; name: string; members: string[] };
   type Devices = { inputs: string[]; outputs: string[] };
   type StateV = { id: string; nick: string; member: boolean; admin: boolean; join: string };
@@ -177,6 +180,7 @@
         messages = [
           { id: "1", group: "general", from: "z", nick: "Жека", text: "го катку", ts: t - 86400000, mine: false },
           { id: "2", group: "general", from: "v", nick: "Валера", text: "через 5 минут", ts: t - 60000, mine: true },
+          { id: "3", group: "general", from: "z", nick: "Жека", text: "конфиг", ts: t - 30000, mine: false, attachments: [{ kind: "file", name: "autoexec.cfg", mime: "text/plain", size: 18432, hash: "" }] },
         ];
         loaded = true;
         showAccess = new URLSearchParams(location.search).get("panel") !== "none";
@@ -243,6 +247,62 @@
   function openInvite() {
     if (me.admin) showAccess = true;
     else say("Коды приглашения даёт админ. Попроси его, и он пришлёт код другу.");
+  }
+
+  // ---------- файлы и гифки ----------
+  let fileInput: HTMLInputElement | undefined = $state();
+  let showGifs = $state(false);
+  let viewer = $state("");
+  let dragOver = $state(false);
+  let sending = $state(false);
+
+  async function sendFiles(files: FileList | File[]) {
+    for (const f of Array.from(files)) {
+      if (f.size > 25 * 1024 * 1024) {
+        say(`«${f.name}» больше 25 МБ`);
+        continue;
+      }
+      sending = true;
+      try {
+        const buf = new Uint8Array(await f.arrayBuffer());
+        const m = await invoke<Chat>("send_file", buf, {
+          headers: {
+            "x-group": current,
+            "x-name": encodeURIComponent(f.name || "картинка.png"),
+            "x-mime": f.type || "application/octet-stream",
+            "x-text": "",
+          },
+        });
+        messages.push(m);
+        scrollDown();
+      } catch (err) {
+        say(String(err));
+      } finally {
+        sending = false;
+      }
+    }
+  }
+  function onPaste(e: ClipboardEvent) {
+    const files = Array.from(e.clipboardData?.files ?? []);
+    if (files.length) {
+      e.preventDefault();
+      sendFiles(files);
+    }
+  }
+  function onDrop(e: DragEvent) {
+    e.preventDefault();
+    dragOver = false;
+    if (e.dataTransfer?.files.length) sendFiles(e.dataTransfer.files);
+  }
+  async function pickGif(url: string, name: string) {
+    showGifs = false;
+    try {
+      const m = await invoke<Chat>("send_gif", { group: current, url, name });
+      messages.push(m);
+      scrollDown();
+    } catch (err) {
+      say(String(err));
+    }
   }
 
   async function send(e: SubmitEvent) {
@@ -412,7 +472,7 @@
         </div>
       </aside>
 
-      <main class="chat glass">
+      <main class="chat glass" class:drag={dragOver} ondragover={(e) => { e.preventDefault(); dragOver = true; }} ondragleave={() => (dragOver = false)} ondrop={onDrop}>
         <div class="chat-head">
           <div class="ch-title">
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2" stroke-linecap="round"><path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"></path></svg>
@@ -443,7 +503,10 @@
               <div class="msg-ava" style:background={msg.mine ? "var(--accent)" : colorFor(msg.from)} style:color={msg.mine ? "var(--on-accent)" : "#fff"}>{(msg.nick || "?")[0]}</div>
               <div class="m-text">
                 <div class="msg-meta"><span class="msg-name">{msg.nick}</span><span class="msg-time">{time(msg.ts)}</span></div>
-                <div class="msg-text">{msg.text}</div>
+                {#if msg.text}<div class="msg-text">{msg.text}</div>{/if}
+                {#each msg.attachments ?? [] as att}
+                  <AttachmentView {att} group={msg.group} author={msg.from} onOpen={(src) => (viewer = src)} {say} />
+                {/each}
               </div>
             </div>
           {/each}
@@ -452,9 +515,10 @@
         <form class="composer-wrap" onsubmit={send}>
           <div class="composer">
             <label for="msg" class="sr-only">Сообщение</label>
-            <input id="msg" bind:value={draft} placeholder="Написать в #{cur.name.toLowerCase()}" autocomplete="off" maxlength="4000" />
-            <button type="button" class="c-btn gif" aria-label="Гифки">GIF</button>
-            <button type="button" class="c-btn" aria-label="Прикрепить картинку">
+            <input id="msg" onpaste={onPaste} bind:value={draft} placeholder="Написать в #{cur.name.toLowerCase()}" autocomplete="off" maxlength="4000" />
+            <button type="button" class="c-btn gif" aria-label="Гифки" onclick={() => (showGifs = !showGifs)}>GIF</button>
+            <input bind:this={fileInput} type="file" multiple hidden onchange={(e) => { if (e.currentTarget.files) sendFiles(e.currentTarget.files); e.currentTarget.value = ""; }} />
+            <button type="button" class="c-btn" aria-label="Прикрепить файл или картинку" title="Файл или картинка до 25 МБ (можно вставить Ctrl+V или перетащить)" disabled={sending} onclick={() => fileInput?.click()}>
               <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="9" cy="9" r="2"></circle><path d="m21 15-5-5L5 21"></path></svg>
             </button>
             <button type="submit" class="send" aria-label="Отправить">
@@ -481,6 +545,14 @@
 
   {#if showAccess && me.admin}
     <AccessPanel {requests} {members} onClose={() => (showAccess = false)} onError={say} />
+  {/if}
+
+  {#if showGifs}<GifPicker onPick={pickGif} onClose={() => (showGifs = false)} />{/if}
+
+  {#if viewer}
+    <div class="modal-bg viewer" role="presentation" onclick={() => (viewer = "")}>
+      <img src={viewer} alt="Картинка из чата" />
+    </div>
   {/if}
 
   {#if groupDialog}
@@ -814,6 +886,19 @@
     text-overflow: ellipsis;
     font-size: 11px;
     color: var(--muted);
+  }
+  .chat.drag {
+    outline: 2px dashed var(--accent);
+    outline-offset: -8px;
+  }
+  .viewer {
+    cursor: zoom-out;
+    background: rgba(0, 0, 0, 0.75);
+  }
+  .viewer img {
+    max-width: 90%;
+    max-height: 90%;
+    border-radius: 12px;
   }
   .join-voice {
     margin-top: 12px;
