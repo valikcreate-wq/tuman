@@ -1,7 +1,38 @@
-# Tauri + SvelteKit + TypeScript
+# Туман
 
-This template should help get you started developing with Tauri, SvelteKit and TypeScript in Vite.
+Закрытый голосовой чат для своих. Без сервера: компы общаются напрямую (P2P через iroh), если напрямую не вышло, через бесплатные публичные релеи. Всё шифруется. Внутрь попадают только по коду приглашения и после «Принять» у админа.
 
-## Recommended IDE Setup
+## Что умеет
+- Голос: Opus 48 кГц, push-to-talk на V или «по голосу», шумодав, «Проверить себя», громкость и заглушение каждого друга, объёмный звук.
+- Доступ: коды приглашения, заявки, пропуска, отзыв доступа, админ на нескольких компах, защита от одинаковых ников.
+- Чат: история, доставка пропущенного, группы со своим голосовым каналом, картинки и файлы до 25 МБ, гифки (Tenor).
+- Игры: игровой режим (окно закрывается целиком), статус «В игре · CS2 · 40 мин», FACEIT.
+- Фишки: клипы на F8, призыв «Зайди, заебал» на F9, оверлей «кто говорит», саундборд, заставка с туманом.
+- Оформление: фоны, своё фото, тема, цвета, шрифты, размер, файл `.tuman-theme`.
+- Автообновление через GitHub Releases, подписанное ключом админа.
 
-[VS Code](https://code.visualstudio.com/) + [Svelte](https://marketplace.visualstudio.com/items?itemName=svelte.svelte-vscode) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer).
+## Запустить у себя (разработка)
+```bash
+npm install
+npm run tauri dev
+```
+Второй профиль на том же компе (для проверки): `TUMAN_PROFILE=2 ./src-tauri/target/debug/tuman`.
+
+## Тесты
+```bash
+cd src-tauri && cargo test
+```
+Сквозной тест `tests/two_peers.rs` поднимает несколько «компов» через настоящий iroh и проверяет доступ, чат, файлы, голос, группы, призыв.
+
+## Выпустить версию для друзей
+1. Поднять версию в `src-tauri/tauri.conf.json` и `package.json`.
+2. `git tag v0.2.0 && git push --tags`
+3. GitHub соберёт установщик для Windows и выложит его в Releases. Уже установленный Туман обновится сам.
+
+## Ключи (никогда не коммитить)
+| Ключ | Где лежит | Зачем |
+|---|---|---|
+| Ключ админа | `%APPDATA%\Tuman\admin.key` (Mac: `~/Library/Application Support/Tuman/admin.key`) | Принимать друзей. Перенос на другой комп: «Код администратора» с паролем. |
+| Ключ подписи обновлений | `~/.tauri/tuman-updater.key` + секрет `TAURI_SIGNING_PRIVATE_KEY` в GitHub | Подписывать обновления. Потеряешь: друзьям придётся переустановить Туман вручную. |
+
+Сделай резервную копию обоих (например, на флешку).
