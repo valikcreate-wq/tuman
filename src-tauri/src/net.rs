@@ -29,9 +29,10 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::{
     audio::Audio,
-    auth::{self, Cert, Invites, Revocation, Roster, SignedCert, SignedRevocation},
+    auth::{self, Cert, Config, Invites, Revocation, Roster, SignedCert, SignedConfig, SignedRevocation},
     chat::{self, Attachment, Group, Msg, SignedGroup, SignedMsg, Store, GENERAL},
     blobs::{self, Blobs},
+    faceit::FaceitStats,
     game::Playing,
 };
 
@@ -69,6 +70,8 @@ enum Ctrl {
         voice: Option<String>,
         #[serde(default)]
         game: Option<Playing>,
+        #[serde(default)]
+        faceit: Option<FaceitStats>,
     },
 }
 
@@ -84,6 +87,7 @@ pub struct PeerView {
     pub relay: bool,
     pub voice: Option<String>,
     pub game: Option<Playing>,
+    pub faceit: Option<FaceitStats>,
 }
 
 #[derive(Serialize, Clone)]
@@ -139,6 +143,7 @@ struct Peer {
     ctrl: mpsc::UnboundedSender<Ctrl>,
     voice: Option<String>,
     game: Option<Playing>,
+    faceit: Option<FaceitStats>,
 }
 
 struct Request {
@@ -166,6 +171,7 @@ pub struct Net {
     store: Store,
     my_voice: RwLock<Option<String>>,
     playing: RwLock<Option<Playing>>,
+    faceit: RwLock<Option<FaceitStats>>,
     blobs: Blobs,
     audio: Arc<Audio>,
     events: EventSink,
@@ -216,6 +222,7 @@ impl Net {
             store,
             my_voice: RwLock::new(None),
             playing: RwLock::new(None),
+            faceit: RwLock::new(None),
             blobs: Blobs::new(&dir),
             endpoint,
             admin_key: RwLock::new(auth::load_admin_key(&dir, &admin_pub)),
@@ -912,7 +919,11 @@ impl Net {
     }
 
     fn presence(&self) -> Ctrl {
-        Ctrl::Presence { voice: self.voice_group(), game: self.playing.read().unwrap().clone() }
+        Ctrl::Presence {
+            voice: self.voice_group(),
+            game: self.playing.read().unwrap().clone(),
+            faceit: self.faceit.read().unwrap().clone(),
+        }
     }
     fn send_presence(&self) {
         let p = self.presence();
@@ -928,6 +939,25 @@ impl Net {
     }
     pub fn playing(&self) -> Option<Playing> {
         self.playing.read().unwrap().clone()
+    }
+
+    /// Моя статистика FACEIT для друзей.
+    pub fn set_faceit(&self, stats: Option<FaceitStats>) {
+        *self.faceit.write().unwrap() = stats;
+        self.send_presence();
+    }
+
+    /// Ключ FACEIT от админа (общий для всех).
+    pub fn faceit_key(&self) -> Option<String> {
+        self.roster.read().unwrap().config.as_ref().map(|c| c.config.faceit_key.clone()).filter(|k| !k.is_empty())
+    }
+
+    pub fn set_faceit_key(&self, key: &str) -> Result<()> {
+        let admin = self.admin_key.read().unwrap().clone().ok_or_else(|| anyhow!("ключ FACEIT вписывает админ"))?;
+        let key: String = key.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let c = SignedConfig::issue(&admin, Config { faceit_key: key, ts: now_ms() });
+        self.update_roster(|r| r.set_config(c, &self.admin_pub));
+        Ok(())
     }
 
     fn same_voice(&self, p: &Peer) -> bool {
@@ -959,6 +989,7 @@ impl Net {
                     relay: sel.map(|x| x.is_relay()).unwrap_or(true),
                     voice: p.voice.clone(),
                     game: p.game.clone(),
+                    faceit: p.faceit.clone(),
                 }
             })
             .collect();
@@ -1164,7 +1195,7 @@ impl Net {
                 }
                 old.conn.close(0u32.into(), b"duplicate");
             }
-            peers.insert(id, Peer { nick: nick.clone(), conn: conn.clone(), ctrl: tx.clone(), voice: None, game: None });
+            peers.insert(id, Peer { nick: nick.clone(), conn: conn.clone(), ctrl: tx.clone(), voice: None, game: None, faceit: None });
         }
         self.audio.add_peer(*id.as_bytes());
         let roster = self.roster.read().unwrap().clone();
@@ -1250,10 +1281,11 @@ impl Net {
                     let nick = self.nick_of(&id_of(&conn));
                     self.emit("summon-reply", serde_json::json!({ "nick": nick, "yes": yes }));
                 }
-                Ok(Ctrl::Presence { voice, game }) => {
+                Ok(Ctrl::Presence { voice, game, faceit }) => {
                     if let Some(p) = self.peers.write().unwrap().get_mut(&id) {
                         p.voice = voice.filter(|v| v.len() <= 64);
                         p.game = game.filter(|g| g.name.chars().count() <= 40);
+                        p.faceit = faceit.filter(|f| f.nick.len() <= 32 && f.last5.len() <= 5);
                     }
                 }
                 Ok(_) => {}

@@ -135,6 +135,11 @@ async fn access_and_voice() {
     send_tone(&mac, 30);
     wait_for("голос Валеры у Жеки", 5, || audio_z.debug_buffered(&id_bytes(&mac)) >= 25).await;
 
+    // Ключ FACEIT вписывает админ, он сам доходит до друзей. Друг подменить его не может.
+    mac.set_faceit_key("test-key-123").unwrap();
+    wait_for("Жека получил ключ FACEIT от админа", 5, || zheka.faceit_key().as_deref() == Some("test-key-123")).await;
+    assert!(zheka.set_faceit_key("мой-ключ").is_err());
+
     // Админ сменил ник: Жека видит новый ник без переподключения.
     assert!(mac.set_nick("ЖЕКА".into()).is_err(), "админ не может взять ник друга");
     mac.set_nick("Валерон".into()).unwrap();
@@ -233,7 +238,7 @@ async fn access_and_voice() {
     let fake_key = SecretKey::generate();
     std::fs::write(dir_fake.join("device.key"), fake_key.to_bytes()).unwrap();
     let forged = SignedCert::issue(&fake_admin, Cert { node: fake_key.public(), nick: "Хакер".into(), issued_at: 1, admin: true });
-    let roster = auth::Roster { certs: vec![forged], revoked: vec![] };
+    let roster = auth::Roster { certs: vec![forged], revoked: vec![], config: None };
     roster.save(&dir_fake);
     let (ev_f, _) = sink();
     let faker = Net::start(ev_f, dir_fake, "Хакер".into(), Audio::new(), apub).await.unwrap();

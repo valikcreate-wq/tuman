@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 const CERT_CTX: &[u8] = b"tuman/cert/v1\0";
 const REVOKE_CTX: &[u8] = b"tuman/revoke/v1\0";
+const CONFIG_CTX: &[u8] = b"tuman/config/v1\0";
 pub const INVITE_PREFIX: &str = "TUMAN-";
 const ADMIN_CODE_PREFIX: &str = "TUMAN-ADMIN-";
 pub const INVITE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -113,11 +114,36 @@ impl SignedRevocation {
     }
 }
 
+/// Общая настройка от админа (сейчас: ключ FACEIT). Подписана, новее заменяет старое.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Config {
+    pub faceit_key: String,
+    pub ts: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SignedConfig {
+    pub config: Config,
+    pub sig: Signature,
+}
+
+impl SignedConfig {
+    pub fn issue(admin: &SecretKey, config: Config) -> Self {
+        let sig = admin.sign(&signing_bytes(CONFIG_CTX, &config));
+        Self { config, sig }
+    }
+    pub fn verify(&self, admin_pub: &PublicKey) -> bool {
+        self.config.faceit_key.len() <= 100 && admin_pub.verify(&signing_bytes(CONFIG_CTX, &self.config), &self.sig).is_ok()
+    }
+}
+
 /// Список участников: у каждого своя копия, при встрече копии сливаются.
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct Roster {
     pub certs: Vec<SignedCert>,
     pub revoked: Vec<SignedRevocation>,
+    #[serde(default)]
+    pub config: Option<SignedConfig>,
 }
 
 impl Roster {
@@ -188,9 +214,23 @@ impl Roster {
         true
     }
 
+    pub fn set_config(&mut self, c: SignedConfig, admin_pub: &PublicKey) -> bool {
+        if !c.verify(admin_pub) {
+            return false;
+        }
+        if self.config.as_ref().is_some_and(|old| old.config.ts >= c.config.ts) {
+            return false;
+        }
+        self.config = Some(c);
+        true
+    }
+
     /// Слить чужую копию. Возвращает true, если что-то изменилось.
     pub fn merge(&mut self, other: Roster, admin_pub: &PublicKey) -> bool {
         let mut changed = false;
+        if let Some(c) = other.config {
+            changed |= self.set_config(c, admin_pub);
+        }
         for r in other.revoked {
             changed |= self.add_revocation(r, admin_pub);
         }

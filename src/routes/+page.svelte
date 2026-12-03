@@ -12,7 +12,8 @@
   import GifPicker from "$lib/GifPicker.svelte";
 
   type Playing = { name: string; since: number };
-  type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean; voice: string | null; game?: Playing | null };
+  type Faceit = { nick: string; level: number; elo: number; delta: number | null; last5: boolean[] };
+  type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean; voice: string | null; game?: Playing | null; faceit?: Faceit | null };
   function gameText(g: Playing | null | undefined) {
     if (!g) return "";
     const min = Math.max(0, Math.round((Date.now() - g.since) / 60000));
@@ -183,7 +184,7 @@
           { id: "d", nick: "Дамир", admin: false, online: false, me: false },
         ];
         peers = [
-          { id: "z", nick: "Жека", speaking: true, ping_ms: 14, relay: false, voice: "general" },
+          { id: "z", nick: "Жека", speaking: true, ping_ms: 14, relay: false, voice: "general", game: { name: "CS2", since: Date.now() - 41 * 60000 }, faceit: { nick: "zheka_cs", level: 7, elo: 1625, delta: 23, last5: [true, true, false, true, false] } },
           { id: "d", nick: "Дамир", speaking: false, ping_ms: 41, relay: true, voice: null },
         ];
         groups = [
@@ -616,6 +617,20 @@
             </div>
           </div>
         </div>
+        {#if live.game}<div class="m-status">{gameText(live.game)}</div>{/if}
+        {#if live.faceit}
+          {@const f = live.faceit}
+          <div class="fc">
+            <div class="fc-lvl" style:background={f.level >= 8 ? "#E5533D" : f.level >= 4 ? "#E9A35B" : "#7FC79A"}>{f.level}</div>
+            <div class="grow">
+              <div class="fc-elo">{f.elo} Elo{#if f.delta != null}<span class:up={f.delta > 0} class:down={f.delta < 0}> {f.delta > 0 ? "+" : ""}{f.delta}</span>{/if}</div>
+              <div class="m-status">FACEIT · {f.nick}</div>
+            </div>
+            <div class="fc-last" aria-label="Последние матчи">
+              {#each f.last5 as w}<span class:w>{w ? "В" : "П"}</span>{/each}
+            </div>
+          </div>
+        {/if}
         <div class="range-head"><label for="vol">Громкость для меня</label><span>{Math.round(vol * 100)}%</span></div>
         <input id="vol" type="range" min="0" max="200" step="5" value={Math.round(vol * 100)} oninput={(e) => setVolume(live.id, +e.currentTarget.value / 100)} />
         <div class="card-btns">
@@ -928,6 +943,56 @@
     max-width: 90%;
     max-height: 90%;
     border-radius: 12px;
+  }
+  .fc {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: var(--panel);
+  }
+  .fc-lvl {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    font-weight: 800;
+  }
+  .fc-elo {
+    font-weight: 800;
+  }
+  .fc-elo .up {
+    color: var(--ok);
+  }
+  .fc-elo .down {
+    color: var(--danger);
+  }
+  .fc-last {
+    display: flex;
+    gap: 3px;
+  }
+  .fc-last span {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--danger) 70%, transparent);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .fc-last span.w {
+    background: color-mix(in srgb, var(--ok) 80%, transparent);
+  }
+  .grow {
+    flex: 1;
+    min-width: 0;
   }
   .join-voice.soft {
     background: var(--panel);

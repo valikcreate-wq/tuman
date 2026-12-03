@@ -39,6 +39,7 @@ chacha20poly1305 = "0.11"
 getrandom = "0.4"
 rusqlite = { version = "0.43", features = ["bundled"] }
 blake3 = "1"
+ureq = "3"
 ogg = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "wav", "ogg", "vorbis", "pcm"] }

@@ -118,6 +118,30 @@
     await invoke("remove_sound", { id: s.id });
     sounds = sounds.filter((x) => x.id !== s.id);
   }
+  // FACEIT
+  type Fc = { nick: string; level: number; elo: number; delta: number | null; last5: boolean[] };
+  let fcNick = $state("");
+  let fcKeySet = $state(false);
+  let fcKey = $state("");
+  let fcStats: Fc | null = $state(null);
+  async function saveFcNick() {
+    try {
+      await invoke("set_faceit_nick", { nick: fcNick });
+      say(fcNick ? "Ник FACEIT сохранён, обновляю статистику" : "FACEIT отключён");
+    } catch (err) {
+      say(String(err));
+    }
+  }
+  async function saveFcKey() {
+    try {
+      await invoke("set_faceit_key", { key: fcKey });
+      fcKeySet = !!fcKey.trim();
+      fcKey = "";
+      say("Ключ FACEIT сохранён и отправлен друзьям");
+    } catch (err) {
+      say(String(err));
+    }
+  }
   let gameMode = $state(true);
   let unloadIdle = $state(true);
   let playing: { name: string } | null = $state(null);
@@ -153,6 +177,10 @@
     const e = await invoke<typeof ex & { sounds: Sound[]; sound_keys: string[] }>("get_extras");
     ex = { clip_secs: e.clip_secs, overlay: e.overlay, spatial: e.spatial, board_volume: e.board_volume };
     sounds = e.sounds;
+    const fc = await invoke<{ nick: string; key_set: boolean; stats: Fc | null }>("get_faceit");
+    fcNick = fc.nick;
+    fcKeySet = fc.key_set;
+    fcStats = fc.stats;
     soundKeys = e.sound_keys;
   });
 
@@ -307,6 +335,24 @@
           </form>
         {:else}
           <div class="hint">{nick}. Сменить ник может админ.</div>
+        {/if}
+
+        <label class="label" for="fc">FACEIT</label>
+        <div class="row">
+          <input id="fc" class="field" bind:value={fcNick} maxlength="32" placeholder="Твой ник на FACEIT" />
+          <button class="btn" onclick={saveFcNick}>Сохранить</button>
+        </div>
+        {#if fcStats}
+          <div class="hint">Уровень {fcStats.level} · {fcStats.elo} Elo{fcStats.delta != null ? ` · ${fcStats.delta > 0 ? "+" : ""}${fcStats.delta} за матч` : ""} · {fcStats.last5.map((w) => (w ? "В" : "П")).join(" ")}</div>
+        {/if}
+        {#if admin}
+          <div class="row" style="margin-top:8px">
+            <input class="field" type="password" bind:value={fcKey} placeholder={fcKeySet ? "Ключ FACEIT задан, можно заменить" : "Ключ FACEIT Data API"} autocomplete="off" />
+            <button class="btn" disabled={!fcKey.trim()} onclick={saveFcKey}>Задать ключ</button>
+          </div>
+          <div class="hint">Ключ бесплатный: developers.faceit.com, раздел App Studio, создать приложение и взять Server side API key. Ты вписываешь его один раз, друзьям он придёт сам.</div>
+        {:else if !fcKeySet}
+          <div class="hint">Статистика появится, когда админ впишет ключ FACEIT.</div>
         {/if}
 
         <label class="label" for="in-dev">Микрофон</label>

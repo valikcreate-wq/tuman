@@ -3,6 +3,7 @@ pub mod audio;
 pub mod auth;
 pub mod blobs;
 pub mod chat;
+pub mod faceit;
 pub mod game;
 pub mod net;
 pub mod keys;
@@ -66,6 +67,11 @@ struct Settings {
     sounds: Vec<SoundCfg>,
     #[serde(default = "default_board_volume")]
     board_volume: f32,
+    /// Мой ник на FACEIT и последний замер (для «+25 за матч»)
+    #[serde(default)]
+    faceit_nick: String,
+    #[serde(default)]
+    faceit_last: Option<faceit::FaceitStats>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -93,6 +99,7 @@ fn default_voice() -> Option<String> {
 
 struct Core {
     keys: keys::Bindings,
+    faceit_at: Mutex<Option<Instant>>,
     /// Окно без фокуса (или спрятано) с этого момента
     unfocused_since: Mutex<Option<Instant>>,
     /// Окно закрыто из-за игры: вернуть, когда игра закончится
@@ -602,6 +609,80 @@ fn play_sound_now(core: &Core, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Обновить свою статистику FACEIT: при запуске и после выхода из CS2, не чаще раза в 2 минуты.
+fn refresh_faceit(core: Arc<Core>, force: bool) {
+    std::thread::spawn(move || {
+        {
+            let mut at = core.faceit_at.lock().unwrap();
+            if !force && at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(120)) {
+                return;
+            }
+            *at = Some(Instant::now());
+        }
+        let Some(net) = core.net.get() else { return };
+        let (nick, prev) = {
+            let s = core.settings.lock().unwrap();
+            (s.faceit_nick.clone(), s.faceit_last.clone())
+        };
+        if nick.is_empty() {
+            net.set_faceit(None);
+            return;
+        }
+        // Пока свежего замера нет, друзья видят прошлый.
+        if prev.is_some() {
+            net.set_faceit(prev.clone());
+        }
+        let Some(key) = net.faceit_key() else { return };
+        match faceit::fetch(&key, &nick, prev.as_ref(), net::now_ms()) {
+            Ok(stats) => {
+                core.settings.lock().unwrap().faceit_last = Some(stats.clone());
+                core.save();
+                net.set_faceit(Some(stats));
+            }
+            Err(e) => eprintln!("[faceit] {e:#}"),
+        }
+    });
+}
+
+#[derive(Serialize)]
+struct FaceitView {
+    nick: String,
+    key_set: bool,
+    stats: Option<faceit::FaceitStats>,
+}
+
+#[tauri::command]
+async fn get_faceit(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<FaceitView, String> {
+    let key_set = core.net(&app).await?.faceit_key().is_some();
+    let s = core.settings.lock().unwrap();
+    Ok(FaceitView { nick: s.faceit_nick.clone(), key_set, stats: s.faceit_last.clone() })
+}
+
+#[tauri::command]
+fn set_faceit_nick(core: State<'_, Arc<Core>>, nick: String) -> Result<(), String> {
+    let nick = nick.trim().to_string();
+    if !nick.is_empty() && !faceit::valid_nick(&nick) {
+        return Err("ник FACEIT: только латиница, цифры, _ и -".into());
+    }
+    {
+        let mut s = core.settings.lock().unwrap();
+        if s.faceit_nick != nick {
+            s.faceit_last = None;
+        }
+        s.faceit_nick = nick;
+    }
+    core.save();
+    refresh_faceit(core.inner().clone(), true);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_faceit_key(app: AppHandle, core: State<'_, Arc<Core>>, key: String) -> Result<(), String> {
+    core.net(&app).await?.set_faceit_key(&key).map_err(|e| e.to_string())?;
+    refresh_faceit(core.inner().clone(), true);
+    Ok(())
+}
+
 fn refresh_keys(core: &Core) {
     let s = core.settings.lock().unwrap();
     let mut list = keys::default_bindings();
@@ -801,6 +882,10 @@ fn start_game_watch(app: AppHandle, core: Arc<Core>, extra: Vec<(String, String)
 
                 // Автостатус для друзей.
                 if snap.game != last_game {
+                    // Вышел из CS2: матч, скорее всего, закончился, обновляем FACEIT.
+                    if last_game.as_deref() == Some("CS2") {
+                        refresh_faceit(core.clone(), false);
+                    }
                     last_game = snap.game.clone();
                     let playing = snap.game.clone().map(|name| game::Playing { name, since: net::now_ms() });
                     if let Some(n) = core.net.get() {
@@ -883,6 +968,7 @@ pub fn run() {
             }
             let core = Arc::new(Core {
                 keys: Arc::new(std::sync::RwLock::new(keys::default_bindings())),
+                faceit_at: Mutex::new(None),
                 unfocused_since: Mutex::new(None),
                 closed_for_game: AtomicBool::new(false),
                 first_window: AtomicBool::new(true),
@@ -905,7 +991,11 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = c.net(&h).await {
                     eprintln!("[net] старт: {e}");
+                    return;
                 }
+                // Пусть сеть сперва найдёт друзей и получит ключ FACEIT от админа.
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                refresh_faceit(c, true);
             });
 
             // Шаг 11: настройки звука и оверлея из прошлого запуска.
@@ -991,6 +1081,9 @@ pub fn run() {
             remove_sound,
             set_sound_key,
             play_sound,
+            get_faceit,
+            set_faceit_nick,
+            set_faceit_key,
             read_theme_file,
             send_chat,
             list_messages,
