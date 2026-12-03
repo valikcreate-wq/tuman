@@ -1,44 +1,175 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
   import TitleBar from "$lib/TitleBar.svelte";
 
-  // Шаг 2: тестовые данные. Настоящие участники и чат появятся в шагах 3 и 4.
-  type Member = { name: string; status: string; color: string; speaking?: boolean; muted?: boolean; away?: boolean };
-  type Msg = { name: string; time: string; text: string; color: string; media?: string };
+  type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean };
+  type Chat = { from: string; nick: string; text: string; ts: number; mine: boolean };
+  type Devices = { inputs: string[]; outputs: string[] };
 
-  const groups = [
-    { name: "Вечерняя катка", short: "ВК", active: true, unread: 0 },
-    { name: "CS2 пати", short: "CS", active: false, unread: 3 },
-    { name: "Школа", short: "Ш", active: false, unread: 12 },
-    { name: "Мемы", short: "М", active: false, unread: 0 },
-  ];
+  const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const palette = ["#5E7F73", "#6B6FA0", "#8A5E7A", "#4F7792", "#B9774A", "#7A8A4F", "#A0656B"];
+  function colorFor(id: string) {
+    let h = 0;
+    for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+    return palette[h % palette.length];
+  }
 
-  const members: Member[] = [
-    { name: "Валера", status: "Говорит", color: "#B9774A", speaking: true },
-    { name: "Жека", status: "В игре · CS2", color: "#5E7F73" },
-    { name: "Дамир", status: "В игре · CS2", color: "#6B6FA0", speaking: true },
-    { name: "Арсен", status: "Микрофон выключен", color: "#8A5E7A", muted: true },
-    { name: "Тимур", status: "В игре · CS2", color: "#4F7792" },
-    { name: "Алихан", status: "Не в сети", color: "#6F7A7C", away: true },
-  ];
+  let myId = $state("");
+  let nick = $state("");
+  let nickDraft = $state("");
+  let needNick = $state(false);
 
-  let messages: Msg[] = $state([
-    { name: "Дамир", time: "21:04", text: "го ещё одну, я разогрелся", color: "#6B6FA0" },
-    { name: "Жека", time: "21:05", text: "смотрите какой я смок кинул на мираже", color: "#5E7F73", media: "[скрин из игры]" },
-    { name: "Тимур", time: "21:06", text: "звук вообще не лагает, кайф", color: "#4F7792", media: "[GIF]" },
-    { name: "Валера", time: "21:07", text: "ну я ж говорил, закидываю лобби", color: "#B9774A" },
-  ]);
-
+  let peers: Peer[] = $state([]);
+  let meSpeaking = $state(false);
+  let messages: Chat[] = $state([]);
   let draft = $state("");
 
-  function send(e: SubmitEvent) {
+  let openMic = $state(false);
+  let muted = $state(false);
+  let deafened = $state(false);
+
+  let showInvite = $state(false);
+  let ticket = $state("");
+  let friendTicket = $state("");
+  let connecting = $state(false);
+  let copied = $state(false);
+
+  let showAudio = $state(false);
+  let devices: Devices = $state({ inputs: [], outputs: [] });
+  let inputDev = $state("");
+  let outputDev = $state("");
+
+  let toast = $state("");
+  let toastTimer: ReturnType<typeof setTimeout>;
+  function say(text: string) {
+    toast = text;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = ""), 3500);
+  }
+
+  let msgsEl: HTMLDivElement | undefined = $state();
+  function scrollDown() {
+    requestAnimationFrame(() => msgsEl?.scrollTo({ top: msgsEl.scrollHeight }));
+  }
+
+  onMount(() => {
+    if (!inTauri) return;
+    const offs: Array<() => void> = [];
+    listen<[Peer[], boolean]>("peers", (e) => {
+      peers = e.payload[0];
+      meSpeaking = e.payload[1];
+    }).then((f) => offs.push(f));
+    listen<Chat>("chat", (e) => {
+      messages.push(e.payload);
+      scrollDown();
+    }).then((f) => offs.push(f));
+    listen<string>("toast", (e) => say(e.payload)).then((f) => offs.push(f));
+
+    invoke<{ id: string; nick: string; open_mic: boolean; input: string | null; output: string | null }>("get_me")
+      .then((me) => {
+        myId = me.id;
+        nick = me.nick;
+        needNick = !me.nick;
+        openMic = me.open_mic;
+        inputDev = me.input ?? "";
+        outputDev = me.output ?? "";
+      })
+      .catch((e) => say("Сеть не запустилась: " + e));
+    return () => offs.forEach((f) => f());
+  });
+
+  async function saveNick(e: SubmitEvent) {
+    e.preventDefault();
+    try {
+      await invoke("set_nick", { nick: nickDraft });
+      nick = nickDraft.trim();
+      needNick = false;
+    } catch (err) {
+      say(String(err));
+    }
+  }
+
+  async function openInvite() {
+    showInvite = true;
+    copied = false;
+    if (!ticket) {
+      try {
+        ticket = await invoke<string>("get_ticket");
+      } catch (err) {
+        say(String(err));
+      }
+    }
+  }
+
+  async function copyTicket() {
+    await navigator.clipboard.writeText(ticket);
+    copied = true;
+  }
+
+  async function connectFriend(e: SubmitEvent) {
+    e.preventDefault();
+    if (!friendTicket.trim()) return;
+    connecting = true;
+    try {
+      await invoke("connect", { ticket: friendTicket });
+      friendTicket = "";
+      showInvite = false;
+    } catch (err) {
+      say(String(err));
+    } finally {
+      connecting = false;
+    }
+  }
+
+  async function send(e: SubmitEvent) {
     e.preventDefault();
     const text = draft.trim();
     if (!text) return;
-    const now = new Date();
-    const time = now.toTimeString().slice(0, 5);
-    messages.push({ name: "Валера", time, text, color: "#B9774A" });
-    draft = "";
+    if (!inTauri) return;
+    try {
+      const m = await invoke<Chat>("send_chat", { text });
+      messages.push(m);
+      draft = "";
+      scrollDown();
+    } catch (err) {
+      say(String(err));
+    }
   }
+
+  function applyVoice() {
+    if (inTauri) invoke("set_voice", { openMic, muted, deafened });
+  }
+  function toggleMute() {
+    muted = !muted;
+    applyVoice();
+  }
+  function toggleDeaf() {
+    deafened = !deafened;
+    applyVoice();
+  }
+
+  async function openAudio() {
+    showAudio = true;
+    devices = await invoke<Devices>("list_devices");
+  }
+  async function applyDevices() {
+    try {
+      await invoke("set_devices", { input: inputDev || null, output: outputDev || null });
+      say("Устройства переключены");
+    } catch (err) {
+      say(String(err));
+    }
+  }
+
+  function time(ts: number) {
+    return new Date(ts).toTimeString().slice(0, 5);
+  }
+
+  const onlinePings = $derived(peers.map((p) => p.ping_ms).filter((x): x is number => x != null));
+  const avgPing = $derived(onlinePings.length ? Math.round(onlinePings.reduce((a, b) => a + b, 0) / onlinePings.length) : null);
+  const modeText = $derived(muted ? "Микрофон выключен" : deafened ? "Звук выключен" : openMic ? "Открытый микрофон" : "Push-to-talk · V");
 </script>
 
 <div class="app">
@@ -50,72 +181,77 @@
 
     <div class="cols">
       <nav aria-label="Группы" class="groups glass">
-        {#each groups as g}
-          <div class="g-wrap">
-            <span class="g-bar" style:height={g.active ? "28px" : "0px"}></span>
-            <button
-              class="g"
-              class:active={g.active}
-              aria-label={g.name}
-              title={g.name}
-            >
-              {g.short}
-              {#if g.unread}<span class="badge">{g.unread}</span>{/if}
-            </button>
-          </div>
-        {/each}
+        <div class="g-wrap">
+          <span class="g-bar" style:height="28px"></span>
+          <button class="g active" aria-label="Туман" title="Туман">Т</button>
+        </div>
         <button class="g-add" aria-label="Создать группу">
           <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
         </button>
         <div style="flex: 1"></div>
-        <button class="g-req" aria-label="Заявки на вход: 2">
+        <button class="g-req" aria-label="Заявки на вход" title="Заявки появятся в шаге 6">
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
-          <span class="badge acc">2</span>
         </button>
       </nav>
 
       <aside class="room glass">
         <div class="room-head">
           <div class="eyebrow">Группа · голос</div>
-          <h1>Вечерняя катка</h1>
-          <div class="room-stat"><span class="dot"></span>5 в голосе · 14 мс</div>
+          <h1>Туман</h1>
+          <div class="room-stat">
+            <span class="dot" style:background={peers.length ? "var(--ok)" : "var(--muted)"}></span>
+            {peers.length + 1} в голосе{#if avgPing != null} · {avgPing} мс{/if}
+            {#if peers.some((p) => p.relay)}· через релей{/if}
+          </div>
         </div>
 
         <div class="members">
-          {#each members as m}
-            <div class="member" class:speaking={m.speaking}>
-              <div class="ava" style:background={m.color} style:opacity={m.away ? 0.45 : 1}>{m.name[0]}</div>
+          <div class="member" class:speaking={meSpeaking}>
+            <div class="ava" style:background="var(--accent)" style:color="var(--on-accent)">{(nick || "?")[0]}</div>
+            <div class="m-text">
+              <div class="m-name">{nick || "Я"}</div>
+              <div class="m-status">{meSpeaking ? "Говорит" : "Это ты"}</div>
+            </div>
+            {#if muted}
+              <svg role="img" aria-label="Микрофон выключен" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2" stroke-linecap="round"><path d="M9 9v3a3 3 0 0 0 5 2.2M15 9.3V5a3 3 0 0 0-5.7-1.3"></path><path d="M19 11a7 7 0 0 1-1 3.5M5 11a7 7 0 0 0 11 5.7M12 19v3M3 3l18 18"></path></svg>
+            {/if}
+            {#if meSpeaking}
+              <div role="img" aria-label="Говорит" class="eq"><span style="height:6px"></span><span style="height:14px"></span><span style="height:9px"></span></div>
+            {/if}
+          </div>
+          {#each peers as p (p.id)}
+            <div class="member" class:speaking={p.speaking}>
+              <div class="ava" style:background={colorFor(p.id)}>{(p.nick || "?")[0]}</div>
               <div class="m-text">
-                <div class="m-name" style:opacity={m.away ? 0.45 : 1}>{m.name}</div>
-                <div class="m-status">{m.status}</div>
+                <div class="m-name">{p.nick}</div>
+                <div class="m-status">
+                  {p.speaking ? "Говорит" : "В голосе"}{#if p.ping_ms != null} · {p.ping_ms} мс{/if}
+                </div>
               </div>
-              {#if m.muted}
-                <svg role="img" aria-label="Микрофон выключен" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2" stroke-linecap="round"><path d="M9 9v3a3 3 0 0 0 5 2.2M15 9.3V5a3 3 0 0 0-5.7-1.3"></path><path d="M19 11a7 7 0 0 1-1 3.5M5 11a7 7 0 0 0 11 5.7M12 19v3M3 3l18 18"></path></svg>
-              {/if}
-              {#if m.speaking}
+              {#if p.speaking}
                 <div role="img" aria-label="Говорит" class="eq"><span style="height:6px"></span><span style="height:14px"></span><span style="height:9px"></span></div>
               {/if}
             </div>
           {/each}
-          <button class="invite">
+          <button class="invite" onclick={openInvite}>
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
             Пригласить друга по коду
           </button>
         </div>
 
         <div class="me">
-          <div class="me-ava">В</div>
-          <div class="m-text">
-            <div class="me-name">Валера</div>
-            <div class="me-sub">Push-to-talk · V</div>
-          </div>
-          <button class="icon-btn" aria-label="Микрофон">
+          <div class="me-ava">{(nick || "?")[0]}</div>
+          <button class="m-text me-open" onclick={openAudio} title="Настройки звука">
+            <div class="me-name">{nick || "Я"}</div>
+            <div class="me-sub">{modeText}</div>
+          </button>
+          <button class="icon-btn" class:off={muted} aria-label={muted ? "Включить микрофон" : "Выключить микрофон"} aria-pressed={muted} onclick={toggleMute}>
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0M12 18v4"></path></svg>
           </button>
-          <button class="icon-btn" aria-label="Звук">
+          <button class="icon-btn" class:off={deafened} aria-label={deafened ? "Включить звук" : "Выключить звук"} aria-pressed={deafened} onclick={toggleDeaf}>
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 14v-2a9 9 0 0 1 18 0v2"></path><rect x="3" y="14" width="5" height="7" rx="2"></rect><rect x="16" y="14" width="5" height="7" rx="2"></rect></svg>
           </button>
-          <button class="icon-btn hang" aria-label="Выйти из комнаты">
+          <button class="icon-btn hang" aria-label="Настройки звука" title="Настройки звука" onclick={openAudio} style="display:none">
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.9v3a2 2 0 0 1-2.2 2A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z" transform="rotate(135 12 12)"></path></svg>
           </button>
         </div>
@@ -126,7 +262,7 @@
           <div class="ch-title">
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2" stroke-linecap="round"><path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"></path></svg>
             <span class="ch-name">общий</span>
-            <span class="ch-sub">· 6 друзей</span>
+            <span class="ch-sub">· {peers.length} {peers.length === 1 ? "друг" : "друзей"} в сети</span>
           </div>
           <div class="pill">
             <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="11" width="18" height="11" rx="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
@@ -134,15 +270,23 @@
           </div>
         </div>
 
-        <div class="msgs">
+        <div class="msgs" bind:this={msgsEl}>
           <div class="day">Сегодня</div>
+          {#if messages.length === 0}
+            <div class="empty">
+              {#if peers.length === 0}
+                Пока тут пусто. Нажми «Пригласить друга по коду» слева, отправь код другу или вставь его код.
+              {:else}
+                Напиши что-нибудь. Чтобы говорить, зажми V.
+              {/if}
+            </div>
+          {/if}
           {#each messages as msg}
             <div class="msg">
-              <div class="msg-ava" style:background={msg.color}>{msg.name[0]}</div>
+              <div class="msg-ava" style:background={msg.mine ? "var(--accent)" : colorFor(msg.from)} style:color={msg.mine ? "var(--on-accent)" : "#fff"}>{(msg.nick || "?")[0]}</div>
               <div class="m-text">
-                <div class="msg-meta"><span class="msg-name">{msg.name}</span><span class="msg-time">{msg.time}</span></div>
+                <div class="msg-meta"><span class="msg-name">{msg.nick}</span><span class="msg-time">{time(msg.ts)}</span></div>
                 <div class="msg-text">{msg.text}</div>
-                {#if msg.media}<div class="media">{msg.media}</div>{/if}
               </div>
             </div>
           {/each}
@@ -164,6 +308,65 @@
       </main>
     </div>
   </div>
+
+  {#if needNick}
+    <div class="modal-bg">
+      <form class="modal glass" onsubmit={saveNick}>
+        <h2>Как тебя зовут?</h2>
+        <p>Этот ник увидят друзья.</p>
+        <!-- svelte-ignore a11y_autofocus -->
+        <input class="field" bind:value={nickDraft} maxlength="24" placeholder="Ник" autofocus />
+        <button class="primary" type="submit" disabled={!nickDraft.trim()}>Готово</button>
+      </form>
+    </div>
+  {/if}
+
+  {#if showInvite}
+    <div class="modal-bg" role="presentation" onclick={(e) => e.target === e.currentTarget && (showInvite = false)}>
+      <div class="modal glass wide">
+        <h2>Позвать друга</h2>
+        <p>Отправь другу свой код (например, в Телеграм). Он вставит его у себя и нажмёт «Подключиться». Или вставь его код сюда.</p>
+        <div class="label">Твой код</div>
+        <div class="ticket">{ticket || "Получаю адрес..."}</div>
+        <button class="primary" onclick={copyTicket} disabled={!ticket}>{copied ? "Скопировано" : "Скопировать код"}</button>
+
+        <form onsubmit={connectFriend}>
+          <div class="label">Код друга</div>
+          <textarea class="field code" bind:value={friendTicket} placeholder="TUMAN1-..." rows="3"></textarea>
+          <button class="primary" type="submit" disabled={connecting || !friendTicket.trim()}>
+            {connecting ? "Подключаюсь..." : "Подключиться"}
+          </button>
+        </form>
+        <button class="ghost" onclick={() => (showInvite = false)}>Закрыть</button>
+      </div>
+    </div>
+  {/if}
+
+  {#if showAudio}
+    <div class="modal-bg" role="presentation" onclick={(e) => e.target === e.currentTarget && (showAudio = false)}>
+      <div class="modal glass wide">
+        <h2>Звук</h2>
+        <label class="label" for="in-dev">Микрофон</label>
+        <select id="in-dev" class="field" bind:value={inputDev} onchange={applyDevices}>
+          <option value="">Как в системе</option>
+          {#each devices.inputs as d}<option value={d}>{d}</option>{/each}
+        </select>
+        <label class="label" for="out-dev">Наушники или колонки</label>
+        <select id="out-dev" class="field" bind:value={outputDev} onchange={applyDevices}>
+          <option value="">Как в системе</option>
+          {#each devices.outputs as d}<option value={d}>{d}</option>{/each}
+        </select>
+        <div class="label">Режим микрофона</div>
+        <div class="seg">
+          <button class:on={!openMic} onclick={() => { openMic = false; applyVoice(); }}>Push-to-talk (V)</button>
+          <button class:on={openMic} onclick={() => { openMic = true; applyVoice(); }}>Всегда включён</button>
+        </div>
+        <button class="ghost" onclick={() => (showAudio = false)}>Закрыть</button>
+      </div>
+    </div>
+  {/if}
+
+  {#if toast}<div class="toast" role="status">{toast}</div>{/if}
 </div>
 
 <style>
@@ -585,5 +788,156 @@
     display: flex;
     align-items: center;
     justify-content: center;
+  }
+
+  .me-open {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    padding: 0;
+  }
+  .icon-btn.off {
+    color: var(--danger);
+  }
+  .empty {
+    align-self: center;
+    max-width: 360px;
+    text-align: center;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+  .modal-bg {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.35);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 10;
+  }
+  .modal {
+    width: 340px;
+    padding: 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--glass);
+  }
+  .modal.wide {
+    width: 460px;
+  }
+  .modal form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 800;
+  }
+  .modal p {
+    margin: 0 0 6px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+  .label {
+    margin-top: 8px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .field {
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 14px;
+    outline: none;
+  }
+  .field:focus {
+    border-color: var(--accent);
+  }
+  select.field option {
+    color: #111;
+  }
+  .field.code,
+  .ticket {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    word-break: break-all;
+    resize: none;
+  }
+  .ticket {
+    max-height: 72px;
+    overflow: auto;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: var(--panel);
+    color: var(--text2);
+    user-select: all;
+  }
+  .primary {
+    height: 44px;
+    border-radius: 12px;
+    border: 0;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 800;
+    font-size: 14px;
+  }
+  .primary:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .ghost {
+    height: 40px;
+    margin-top: 4px;
+    border-radius: 12px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-weight: 700;
+  }
+  .seg {
+    display: flex;
+    gap: 6px;
+    padding: 4px;
+    border-radius: 12px;
+    background: var(--panel);
+  }
+  .seg button {
+    flex: 1;
+    height: 36px;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--muted);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .seg button.on {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .toast {
+    position: absolute;
+    left: 50%;
+    bottom: 28px;
+    transform: translateX(-50%);
+    padding: 12px 18px;
+    border-radius: 14px;
+    background: var(--glass);
+    backdrop-filter: blur(var(--blur));
+    border: 1px solid var(--line);
+    font-size: 13px;
+    font-weight: 600;
+    z-index: 20;
   }
 </style>
