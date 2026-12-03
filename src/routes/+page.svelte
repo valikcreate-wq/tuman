@@ -7,6 +7,7 @@
   import AccessPanel from "$lib/AccessPanel.svelte";
   import Settings from "$lib/Settings.svelte";
   import Splash from "$lib/Splash.svelte";
+  import Updater from "$lib/Updater.svelte";
 
   type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean; voice: string | null };
   type Chat = { id: string; group: string; from: string; nick: string; text: string; ts: number; mine: boolean };
@@ -538,6 +539,8 @@
   {/if}
 
   {#if toast}<div class="toast" role="status">{toast}</div>{/if}
+
+  <Updater />
 
   {#if showSplash}<Splash onDone={() => (showSplash = false)} />{/if}
 </div>
