@@ -86,6 +86,38 @@
   let outputDev = $state("");
   let nickDraft = $state("");
   let noise = $state("mid");
+  // Шаг 11
+  type Sound = { id: string; name: string; key: string | null };
+  let ex = $state({ clip_secs: 30, overlay: false, spatial: false, board_volume: 0.8 });
+  let sounds: Sound[] = $state([]);
+  let soundKeys: string[] = $state([]);
+  let soundInput: HTMLInputElement | undefined = $state();
+  async function saveExtras() {
+    if (inTauri) await invoke("set_extras", { clipSecs: ex.clip_secs, overlay: ex.overlay, spatial: ex.spatial, boardVolume: ex.board_volume });
+  }
+  async function addSound(e: Event) {
+    const f = (e.target as HTMLInputElement).files?.[0];
+    (e.target as HTMLInputElement).value = "";
+    if (!f) return;
+    try {
+      const s = await invoke<Sound>("add_sound", new Uint8Array(await f.arrayBuffer()), { headers: { "x-name": encodeURIComponent(f.name) } });
+      sounds.push(s);
+    } catch (err) {
+      say(String(err));
+    }
+  }
+  async function setKey(s: Sound, key: string) {
+    try {
+      await invoke("set_sound_key", { id: s.id, key: key || null });
+      sounds = sounds.map((x) => (x.id === s.id ? { ...x, key: key || null } : x.key === key && key ? { ...x, key: null } : x));
+    } catch (err) {
+      say(String(err));
+    }
+  }
+  async function removeSound(s: Sound) {
+    await invoke("remove_sound", { id: s.id });
+    sounds = sounds.filter((x) => x.id !== s.id);
+  }
   let gameMode = $state(true);
   let unloadIdle = $state(true);
   let playing: { name: string } | null = $state(null);
@@ -118,6 +150,10 @@
     gameMode = g.game_mode;
     unloadIdle = g.unload_idle;
     playing = g.playing;
+    const e = await invoke<typeof ex & { sounds: Sound[]; sound_keys: string[] }>("get_extras");
+    ex = { clip_secs: e.clip_secs, overlay: e.overlay, spatial: e.spatial, board_volume: e.board_volume };
+    sounds = e.sounds;
+    soundKeys = e.sound_keys;
   });
 
   async function applyDevices() {
@@ -316,6 +352,53 @@
           Голос, клавиша V и трей работают всегда. Окно вернётся по клику на значок в трее или само после игры.
           {playing ? `Сейчас: ${playing.name}.` : ""}
         </div>
+
+        <div class="label">Горячие клавиши</div>
+        <div class="keys">
+          <div><kbd>V</kbd> говорить (push-to-talk)</div>
+          <div><kbd>F8</kbd> сохранить клип</div>
+          <div><kbd>F9</kbd> позвать группу: «Зайди, заебал»</div>
+        </div>
+        <div class="hint">Клавиши не перехватываются: игра и другие программы их тоже получают.</div>
+
+        <div class="label">Клипы (F8)</div>
+        <div class="seg">
+          {#each [15, 30, 60] as sec}
+            <button class:on={ex.clip_secs === sec} onclick={() => { ex.clip_secs = sec; saveExtras(); }}>{sec} сек</button>
+          {/each}
+        </div>
+        <div class="row">
+          <button class="btn" onclick={() => invoke("save_clip")} disabled={!inTauri}>Сохранить клип сейчас</button>
+        </div>
+        <div class="hint">Туман помнит последние секунды голоса всей комнаты, пока ты в голосе. Клип сохраняется только у тебя, в папку Видео/Туман/Клипы (на Mac: Фильмы).</div>
+
+        <div class="label">Поверх игры</div>
+        <label class="check"><input type="checkbox" bind:checked={ex.overlay} onchange={saveExtras} /> Оверлей «кто говорит» в левом верхнем углу</label>
+        <div class="hint">Оверлей держит отдельное маленькое окно, это плюс 30–50 МБ памяти. В CS2 ставь режим «Полноэкранный в окне», иначе окна поверх игры не видны.</div>
+
+        <div class="label">Объёмный звук</div>
+        <label class="check"><input type="checkbox" bind:checked={ex.spatial} onchange={saveExtras} /> Расставить друзей вокруг себя</label>
+        <div class="hint">Откуда звучит друг, выбирается в его карточке (клик по другу). Нужны наушники.</div>
+
+        <div class="label">Саундборд · {sounds.length} из 12</div>
+        {#each sounds as snd (snd.id)}
+          <div class="snd">
+            <button class="mini play" title="Проиграть" onclick={() => invoke("play_sound", { id: snd.id }).catch((e) => say(String(e)))}>▶</button>
+            <span class="grow">{snd.name}</span>
+            <select class="keysel" value={snd.key ?? ""} onchange={(e) => setKey(snd, e.currentTarget.value)} aria-label="Клавиша для звука">
+              <option value="">без клавиши</option>
+              {#each soundKeys as k}<option value={k}>{k}</option>{/each}
+            </select>
+            <button class="mini" title="Удалить" onclick={() => removeSound(snd)}>×</button>
+          </div>
+        {/each}
+        <input bind:this={soundInput} type="file" accept=".mp3,.wav,.ogg,audio/*" hidden onchange={addSound} />
+        <div class="row">
+          <button class="btn" disabled={!inTauri || sounds.length >= 12} onclick={() => soundInput?.click()}>Добавить звук</button>
+        </div>
+        <div class="range-head"><label for="bv">Громкость звуков</label><span>{Math.round(ex.board_volume * 100)}%</span></div>
+        <input id="bv" type="range" min="0" max="150" step="5" value={Math.round(ex.board_volume * 100)} onchange={(e) => { ex.board_volume = +e.currentTarget.value / 100; saveExtras(); }} />
+        <div class="hint">mp3, wav или ogg до 5 секунд. Звук слышат все в голосе и ты сам. Шумодав его не трогает.</div>
       {/if}
     </div>
 
@@ -624,6 +707,49 @@
     font-size: 12px;
     font-weight: 700;
     padding: 0;
+  }
+  .keys {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13px;
+  }
+  kbd {
+    display: inline-block;
+    min-width: 26px;
+    margin-right: 6px;
+    padding: 2px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--line2);
+    background: var(--panel);
+    font-family: ui-monospace, monospace;
+    font-size: 12px;
+    text-align: center;
+  }
+  .snd {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 6px;
+    padding: 6px 8px;
+    border-radius: 10px;
+    background: var(--panel);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .play {
+    color: var(--accent) !important;
+  }
+  .keysel {
+    padding: 4px 6px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--text);
+    font-size: 12px;
+  }
+  .keysel option {
+    color: #111;
   }
   .foot {
     display: flex;

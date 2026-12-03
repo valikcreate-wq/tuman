@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Права главного окна",
-  "windows": ["main"],
+  "windows": ["main", "overlay", "summon-*"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",
@@ -13,6 +13,9 @@
     "dialog:allow-open",
     "dialog:allow-save",
     "updater:default",
-    "process:allow-restart"
+    "process:allow-restart",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
+    "notification:default"
   ]
 }

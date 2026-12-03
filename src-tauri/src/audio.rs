@@ -9,7 +9,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
         mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -93,6 +93,82 @@ struct PeerAudio {
     decoder: opus::Decoder,
     last_packet: Option<Instant>,
     volume: f32,
+    space: Spatial,
+}
+
+/// Объёмный звук (SPEC 3.2): панорама равной мощности, задержка до 0,6 мс между ушами,
+/// лёгкое приглушение для «сзади». Без HRTF и без видеокарты.
+#[derive(Default)]
+struct Spatial {
+    /// Прошлые сэмплы для задержки дальнего уха
+    hist: [f32; 32],
+    lp: f32,
+}
+
+/// Направление 0..8: 0 спереди, 2 справа, 4 сзади, 6 слева (по часовой стрелке через 45°).
+pub const NO_POSITION: u8 = 255;
+const MAX_ITD: f32 = 0.0006 * RATE as f32;
+
+impl Spatial {
+    /// Разложить моно-кадр друга по ушам и добавить в микс.
+    fn render(&mut self, pos: u8, gain: f32, input: &[f32], l: &mut [f32], r: &mut [f32]) {
+        if pos == NO_POSITION {
+            for i in 0..input.len() {
+                l[i] += input[i] * gain;
+                r[i] += input[i] * gain;
+            }
+            return;
+        }
+        let az = pos as f32 * std::f32::consts::FRAC_PI_4;
+        let pan = az.sin(); // -1 слева .. +1 справа
+        let ang = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+        let (gl, gr) = (ang.cos() * gain, ang.sin() * gain);
+        let delay = (pan.abs() * MAX_ITD).round() as usize;
+        let behind = az.cos() < -0.1;
+        let n = input.len();
+        for i in 0..n {
+            let mut x = input[i];
+            if behind {
+                self.lp += 0.35 * (x - self.lp);
+                x = self.lp * 0.9;
+            }
+            // Дальнее ухо слышит тот же звук на `delay` сэмплов позже.
+            let late = if delay == 0 {
+                x
+            } else if i >= delay {
+                let j = i - delay;
+                if behind { input[j] * 0.9 } else { input[j] }
+            } else {
+                self.hist[32 - delay + i]
+            };
+            if pan >= 0.0 {
+                r[i] += x * gr;
+                l[i] += late * gl;
+            } else {
+                l[i] += x * gl;
+                r[i] += late * gr;
+            }
+        }
+        let tail = &input[n.saturating_sub(32)..];
+        self.hist[32 - tail.len()..].copy_from_slice(tail);
+    }
+}
+
+/// Кольцевой буфер клипов: последние N секунд итогового микса (16 бит, чтобы влезало в 3 МБ).
+struct ClipRing {
+    buf: VecDeque<i16>,
+    cap: usize,
+}
+
+impl ClipRing {
+    fn push(&mut self, frame: &[f32]) {
+        for &s in frame {
+            if self.buf.len() >= self.cap {
+                self.buf.pop_front();
+            }
+            self.buf.push_back((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+    }
 }
 
 impl PeerAudio {
@@ -104,6 +180,7 @@ impl PeerAudio {
             decoder: opus::Decoder::new(RATE, opus::Channels::Mono)?,
             last_packet: None,
             volume: 1.0,
+            space: Spatial::default(),
         })
     }
 
@@ -168,6 +245,16 @@ struct Shared {
     volumes: Mutex<HashMap<[u8; 32], f32>>,
     peers: Mutex<HashMap<[u8; 32], PeerAudio>>,
     sink: OnceLock<VoiceSink>,
+    clip: Mutex<ClipRing>,
+    /// Мой голос, ушедший друзьям: попадает в клип вместе с остальными
+    mine_for_clip: Mutex<VecDeque<f32>>,
+    /// Саундборд: то, что уходит друзьям, и то, что слышу я
+    board_tx: Mutex<VecDeque<f32>>,
+    board_local: Mutex<VecDeque<f32>>,
+    /// Громкость саундборда, f32 в битах
+    board_gain: AtomicU32,
+    spatial_on: AtomicBool,
+    positions: Mutex<HashMap<[u8; 32], u8>>,
 }
 
 impl Shared {
@@ -215,8 +302,13 @@ impl MicChain {
         let ptt = sh.ptt.load(Ordering::Relaxed);
         let noise = Noise::from_u8(sh.noise.load(Ordering::Relaxed));
 
+        let board_active = !sh.board_tx.lock().unwrap().is_empty();
+        if silent && board_active {
+            sh.board_tx.lock().unwrap().clear();
+        }
+
         // Ничего не нужно: не тратим процессор на шумодав.
-        if !testing && (silent || (!voice_mode && !ptt)) {
+        if !testing && (silent || (!voice_mode && !ptt && !board_active)) {
             self.hang = 0;
             sh.transmitting.store(false, Ordering::Relaxed);
             return None;
@@ -271,10 +363,31 @@ impl MicChain {
             return None;
         }
 
-        let tx = !silent && gate;
-        sh.transmitting.store(tx, Ordering::Relaxed);
+        // Голос молчит, а звук саундборда играет: передаём только его.
+        if !gate && board_active {
+            frame.fill(0.0);
+        }
+        let tx = !silent && (gate || board_active);
+        // Саундборд подмешивается в обход шумодава, иначе он бы его «съел».
+        if tx && board_active {
+            let g = f32::from_bits(sh.board_gain.load(Ordering::Relaxed));
+            let mut q = sh.board_tx.lock().unwrap();
+            for s in frame.iter_mut() {
+                match q.pop_front() {
+                    Some(b) => *s = (*s + b * g).clamp(-1.0, 1.0),
+                    None => break,
+                }
+            }
+        }
+        sh.transmitting.store(tx && gate, Ordering::Relaxed);
         if !tx {
             return None;
+        }
+        {
+            let mut m = sh.mine_for_clip.lock().unwrap();
+            if m.len() < RATE as usize {
+                m.extend(frame.iter().copied());
+            }
         }
         self.packet[..4].copy_from_slice(&self.seq.to_be_bytes());
         let n = self.enc.encode_float(frame, &mut self.packet[4..]).ok()?;
@@ -315,6 +428,13 @@ impl Audio {
             test: Mutex::new(MicTest::Idle),
             volumes: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
+            clip: Mutex::new(ClipRing { buf: VecDeque::new(), cap: RATE as usize * 30 }),
+            mine_for_clip: Mutex::new(VecDeque::new()),
+            board_tx: Mutex::new(VecDeque::new()),
+            board_local: Mutex::new(VecDeque::new()),
+            board_gain: AtomicU32::new(0.8f32.to_bits()),
+            spatial_on: AtomicBool::new(false),
+            positions: Mutex::new(HashMap::new()),
             sink: OnceLock::new(),
         });
         let (tx, rx) = mpsc::channel::<Cmd>();
@@ -354,6 +474,55 @@ impl Audio {
     pub fn set_deafened(&self, on: bool) {
         self.shared.deafened.store(on, Ordering::Relaxed);
     }
+    // ---------- Клипы ----------
+
+    /// Длина клипа: 15, 30 или 60 секунд.
+    pub fn set_clip_seconds(&self, secs: u32) {
+        let mut c = self.shared.clip.lock().unwrap();
+        c.cap = RATE as usize * secs.clamp(5, 60) as usize;
+        while c.buf.len() > c.cap {
+            c.buf.pop_front();
+        }
+    }
+
+    /// Сохранить последние секунды комнаты в Ogg Opus.
+    pub fn save_clip(&self, path: &std::path::Path) -> Result<f32> {
+        let pcm: Vec<f32> = self.shared.clip.lock().unwrap().buf.iter().map(|&s| s as f32 / 32767.0).collect();
+        if pcm.len() < RATE as usize / 2 {
+            return Err(anyhow!("пока нечего сохранять: клип пишется, только когда ты в голосе"));
+        }
+        let bytes = encode_ogg_opus(&pcm)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, bytes)?;
+        Ok(pcm.len() as f32 / RATE as f32)
+    }
+
+    // ---------- Саундборд ----------
+
+    /// Сыграть звук (48 кГц моно): друзьям и себе.
+    pub fn play_board(&self, pcm: &[f32]) {
+        let mut tx = self.shared.board_tx.lock().unwrap();
+        let mut local = self.shared.board_local.lock().unwrap();
+        tx.clear();
+        local.clear();
+        tx.extend(pcm.iter().copied());
+        local.extend(pcm.iter().copied());
+    }
+    pub fn set_board_gain(&self, g: f32) {
+        self.shared.board_gain.store(g.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    }
+
+    // ---------- Объёмный звук ----------
+
+    pub fn set_spatial(&self, on: bool) {
+        self.shared.spatial_on.store(on, Ordering::Relaxed);
+    }
+    pub fn set_position(&self, id: [u8; 32], pos: u8) {
+        self.shared.positions.lock().unwrap().insert(id, if pos < 8 { pos } else { NO_POSITION });
+    }
+
     /// Не в голосовом канале: микрофон не обрабатывается и никуда не уходит.
     pub fn set_in_voice(&self, on: bool) {
         self.shared.in_voice.store(on, Ordering::Relaxed);
@@ -558,53 +727,216 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let ch = cfg.channels as usize;
-    let mut resampler = Resampler::new(RATE, cfg.sample_rate);
-    let mut ready: Vec<f32> = Vec::with_capacity(8192);
-    let mut mix = [0f32; FRAME];
-    let mut one = [0f32; FRAME];
+    let mut rs_l = Resampler::new(RATE, cfg.sample_rate);
+    let mut rs_r = Resampler::new(RATE, cfg.sample_rate);
+    let mut ready_l: Vec<f32> = Vec::with_capacity(8192);
+    let mut ready_r: Vec<f32> = Vec::with_capacity(8192);
+    let mut mix = Mixer::default();
 
     let stream = dev.build_output_stream::<T, _, _>(
         cfg,
         move |data: &mut [T], _| {
             let frames = data.len() / ch;
-            while ready.len() < frames {
-                mix.fill(0.0);
-                let deaf = shared.deafened.load(Ordering::Relaxed);
-                if let Ok(mut peers) = shared.peers.lock() {
-                    for p in peers.values_mut() {
-                        if p.pull(&mut one) && !deaf {
-                            for (m, s) in mix.iter_mut().zip(one.iter()) {
-                                *m += s * p.volume;
-                            }
-                        }
-                    }
-                }
-                if let Ok(mut t) = shared.test.lock() {
-                    if let MicTest::Playing(q) = &mut *t {
-                        for m in mix.iter_mut() {
-                            match q.pop_front() {
-                                Some(s) => *m += s,
-                                None => break,
-                            }
-                        }
-                        if q.is_empty() {
-                            *t = MicTest::Idle;
-                        }
-                    }
-                }
-                resampler.process(&mix, &mut ready);
+            while ready_l.len() < frames {
+                mix.next_frame(&shared);
+                rs_l.process(&mix.l, &mut ready_l);
+                rs_r.process(&mix.r, &mut ready_r);
             }
             for (i, frame) in data.chunks_mut(ch).enumerate() {
-                let s = T::from_sample(ready[i].clamp(-1.0, 1.0));
-                frame.fill(s);
+                let (l, r) = (ready_l[i].clamp(-1.0, 1.0), ready_r[i].clamp(-1.0, 1.0));
+                match ch {
+                    1 => frame[0] = T::from_sample((l + r) * 0.5),
+                    _ => {
+                        frame[0] = T::from_sample(l);
+                        frame[1] = T::from_sample(r);
+                        for x in frame.iter_mut().skip(2) {
+                            *x = T::from_sample((l + r) * 0.5);
+                        }
+                    }
+                }
             }
-            ready.drain(..frames);
+            ready_l.drain(..frames);
+            ready_r.drain(..frames.min(ready_r.len()));
         },
         |e| eprintln!("[audio] ошибка вывода: {e}"),
         None,
     )?;
     stream.play()?;
     Ok(stream)
+}
+
+/// Сборка 20 мс того, что слышно в наушниках, плюс запись в клип.
+struct Mixer {
+    l: [f32; FRAME],
+    r: [f32; FRAME],
+    one: [f32; FRAME],
+    clip: [f32; FRAME],
+}
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Self { l: [0.0; FRAME], r: [0.0; FRAME], one: [0.0; FRAME], clip: [0.0; FRAME] }
+    }
+}
+
+impl Mixer {
+    fn next_frame(&mut self, sh: &Shared) {
+        self.l.fill(0.0);
+        self.r.fill(0.0);
+        self.clip.fill(0.0);
+        let deaf = sh.deafened.load(Ordering::Relaxed);
+        let spatial = sh.spatial_on.load(Ordering::Relaxed);
+        let positions = sh.positions.lock().map(|p| p.clone()).unwrap_or_default();
+        if let Ok(mut peers) = sh.peers.lock() {
+            for (id, p) in peers.iter_mut() {
+                if p.pull(&mut self.one) {
+                    for (c, s) in self.clip.iter_mut().zip(self.one.iter()) {
+                        *c += s;
+                    }
+                    if !deaf {
+                        let pos = if spatial { positions.get(id).copied().unwrap_or(NO_POSITION) } else { NO_POSITION };
+                        p.space.render(pos, p.volume, &self.one, &mut self.l, &mut self.r);
+                    }
+                }
+            }
+        }
+        // Мой голос: в клип, но не себе в уши.
+        if let Ok(mut m) = sh.mine_for_clip.lock() {
+            for c in self.clip.iter_mut() {
+                match m.pop_front() {
+                    Some(s) => *c += s,
+                    None => break,
+                }
+            }
+        }
+        // Саундборд себе в уши.
+        if let Ok(mut q) = sh.board_local.lock() {
+            let g = f32::from_bits(sh.board_gain.load(Ordering::Relaxed));
+            for i in 0..FRAME {
+                match q.pop_front() {
+                    Some(s) => {
+                        self.l[i] += s * g;
+                        self.r[i] += s * g;
+                    }
+                    None => break,
+                }
+            }
+        }
+        if let Ok(mut t) = sh.test.lock() {
+            if let MicTest::Playing(q) = &mut *t {
+                for i in 0..FRAME {
+                    match q.pop_front() {
+                        Some(s) => {
+                            self.l[i] += s;
+                            self.r[i] += s;
+                        }
+                        None => break,
+                    }
+                }
+                if q.is_empty() {
+                    *t = MicTest::Idle;
+                }
+            }
+        }
+        // Клип пишется, только пока я в голосе.
+        if sh.in_voice.load(Ordering::Relaxed) {
+            if let Ok(mut c) = sh.clip.lock() {
+                c.push(&self.clip);
+            }
+        }
+    }
+}
+
+/// PCM 48 кГц моно → файл Ogg Opus (играется в любом плеере и в Телеграме).
+pub fn encode_ogg_opus(pcm: &[f32]) -> Result<Vec<u8>> {
+    use ogg::writing::{PacketWriteEndInfo, PacketWriter};
+    const PRE_SKIP: u16 = 312;
+    let mut enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Audio)?;
+    enc.set_bitrate(opus::Bitrate::Bits(64_000))?;
+    let mut out = Vec::new();
+    {
+        let mut w = PacketWriter::new(&mut out);
+        let serial = 0x7475_6d61; // «tuma»
+        let mut head = b"OpusHead".to_vec();
+        head.push(1);
+        head.push(1);
+        head.extend(PRE_SKIP.to_le_bytes());
+        head.extend(RATE.to_le_bytes());
+        head.extend(0i16.to_le_bytes());
+        head.push(0);
+        w.write_packet(head, serial, PacketWriteEndInfo::EndPage, 0)?;
+        let vendor = b"tuman";
+        let mut tags = b"OpusTags".to_vec();
+        tags.extend((vendor.len() as u32).to_le_bytes());
+        tags.extend(vendor);
+        tags.extend(0u32.to_le_bytes());
+        w.write_packet(tags, serial, PacketWriteEndInfo::EndPage, 0)?;
+        let frames: Vec<&[f32]> = pcm.chunks(FRAME).collect();
+        let mut buf = [0u8; 4000];
+        let mut padded = [0f32; FRAME];
+        for (i, f) in frames.iter().enumerate() {
+            padded.fill(0.0);
+            padded[..f.len()].copy_from_slice(f);
+            let n = enc.encode_float(&padded, &mut buf)?;
+            let gp = PRE_SKIP as u64 + ((i + 1) * FRAME) as u64;
+            let end = if i + 1 == frames.len() {
+                PacketWriteEndInfo::EndStream
+            } else if (i + 1) % 50 == 0 {
+                PacketWriteEndInfo::EndPage
+            } else {
+                PacketWriteEndInfo::NormalPacket
+            };
+            w.write_packet(buf[..n].to_vec(), serial, end, gp)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Звук для саундборда: mp3/wav/ogg → 48 кГц моно, не длиннее 5 секунд.
+pub fn decode_sound(bytes: Vec<u8>, ext: &str) -> Result<Vec<f32>> {
+    use symphonia::core::{
+        codecs::audio::AudioDecoderOptions,
+        formats::{probe::Hint, FormatOptions, TrackType},
+        io::MediaSourceStream,
+        meta::MetadataOptions,
+    };
+    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension(ext);
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .map_err(|_| anyhow!("не получилось прочитать звук: подходят mp3, wav и ogg"))?;
+    let track = format.default_track(TrackType::Audio).ok_or_else(|| anyhow!("в файле нет звука"))?;
+    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or_else(|| anyhow!("в файле нет звука"))?.clone();
+    let track_id = track.id;
+    let rate = params.sample_rate.unwrap_or(RATE);
+    let channels = params.channels.as_ref().map(|c| c.count()).unwrap_or(1).max(1);
+    let mut dec = symphonia::default::get_codecs()
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
+        .map_err(|_| anyhow!("этот формат звука не поддерживается"))?;
+    let mut mono = Vec::new();
+    let mut inter: Vec<f32> = Vec::new();
+    let limit = rate as usize * 5 + rate as usize / 2;
+    while let Ok(Some(packet)) = format.next_packet() {
+        if packet.track_id != track_id {
+            continue;
+        }
+        let Ok(buf) = dec.decode(&packet) else { continue };
+        inter.resize(buf.samples_interleaved(), 0.0);
+        buf.copy_to_slice_interleaved(&mut inter);
+        for f in inter.chunks(channels) {
+            mono.push(f.iter().sum::<f32>() / channels as f32);
+        }
+        if mono.len() > limit {
+            return Err(anyhow!("звук длиннее 5 секунд, обрежь его"));
+        }
+    }
+    if mono.is_empty() {
+        return Err(anyhow!("в файле нет звука"));
+    }
+    let mut out = Vec::with_capacity(mono.len() * RATE as usize / rate as usize + 8);
+    Resampler::new(rate, RATE).process(&mono, &mut out);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -740,6 +1072,56 @@ mod tests {
             assert!(chain.process(&sh, &mut frame).is_none(), "во время проверки друзьям ничего не уходит");
         }
         assert_eq!(a.mic_test_state(), "playing");
+    }
+
+    #[test]
+    fn spatial_left_right_back() {
+        let tone: Vec<f32> = (0..FRAME).map(|i| (i as f32 * 0.05).sin()).collect();
+        let energy = |pos: u8| {
+            let mut sp = Spatial::default();
+            let (mut l, mut r) = ([0f32; FRAME], [0f32; FRAME]);
+            sp.render(pos, 1.0, &tone, &mut l, &mut r);
+            (l.iter().map(|x| x * x).sum::<f32>(), r.iter().map(|x| x * x).sum::<f32>())
+        };
+        let (l, r) = energy(2);
+        assert!(r > l * 10.0, "справа: в правом ухе громче");
+        let (l, r) = energy(6);
+        assert!(l > r * 10.0, "слева: в левом ухе громче");
+        let (lf, rf) = energy(0);
+        let (lb, rb) = energy(4);
+        assert!((lf - rf).abs() < 1.0, "спереди: поровну");
+        assert!(lb + rb < lf + rf, "сзади: чуть приглушено");
+        let (l, r) = energy(NO_POSITION);
+        assert!((l - r).abs() < 1e-3);
+    }
+
+    #[test]
+    fn clip_ring_and_ogg() {
+        let mut ring = ClipRing { buf: VecDeque::new(), cap: RATE as usize };
+        for _ in 0..100 {
+            ring.push(&[0.5; FRAME]);
+        }
+        assert_eq!(ring.buf.len(), RATE as usize, "держит только последние N секунд");
+        let pcm: Vec<f32> = (0..RATE as usize * 2).map(|i| (i as f32 * 0.03).sin() * 0.3).collect();
+        let ogg = encode_ogg_opus(&pcm).unwrap();
+        assert_eq!(&ogg[..4], b"OggS");
+        assert!(ogg.windows(8).any(|w| w == b"OpusHead"));
+        println!("2 сек клипа = {} КБ", ogg.len() / 1024);
+    }
+
+    #[test]
+    fn board_goes_out_even_without_ptt() {
+        let sh = shared();
+        let a = Audio { shared: sh.clone(), cmd: Mutex::new(mpsc::channel().0) };
+        let mut chain = MicChain::new().unwrap();
+        let mut frame = [0f32; FRAME];
+        assert!(chain.process(&sh, &mut frame).is_none());
+        a.play_board(&vec![0.3; FRAME * 3]);
+        let sent = (0..5).filter(|_| { frame.fill(0.0); chain.process(&sh, &mut frame).is_some() }).count();
+        assert_eq!(sent, 3, "три кадра звука ушли друзьям без нажатия V");
+        sh.muted.store(true, Ordering::Relaxed);
+        a.play_board(&vec![0.3; FRAME * 3]);
+        assert!(chain.process(&sh, &mut frame).is_none(), "микрофон выключен: и звуки не уходят");
     }
 
     #[test]

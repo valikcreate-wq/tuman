@@ -55,6 +55,16 @@ enum Ctrl {
     SyncData { msgs: Vec<SignedMsg>, groups: Vec<SignedGroup> },
     Group { g: SignedGroup },
     /// В голосе какой группы я сейчас (None = не в голосе)
+    /// Призыв «Зайди, заебал» (SPEC 3.6)
+    Summon {
+        id: String,
+        group: String,
+        game: Option<String>,
+    },
+    SummonReply {
+        id: String,
+        yes: bool,
+    },
     Presence {
         voice: Option<String>,
         #[serde(default)]
@@ -766,6 +776,34 @@ impl Net {
         }
     }
 
+    // ---------- Призыв ----------
+
+    /// Позвать всех из группы, кто в сети. Вернёт, скольких позвали.
+    pub fn summon(&self, gid: &str) -> Result<usize> {
+        if !self.in_group(gid, &self.me()) {
+            bail!("ты не в этой группе");
+        }
+        let members = self.group_members(gid).unwrap_or_default();
+        let game = self.playing().map(|p| p.name);
+        let id = chat::random_id();
+        let mut n = 0;
+        for (pid, p) in self.peers.read().unwrap().iter() {
+            if members.contains(pid) {
+                let _ = p.ctrl.send(Ctrl::Summon { id: id.clone(), group: gid.into(), game: game.clone() });
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    pub fn summon_reply(&self, to: &str, id: &str, yes: bool) -> Result<()> {
+        let to: PublicKey = to.parse().map_err(|_| anyhow!("неверный ключ"))?;
+        let peers = self.peers.read().unwrap();
+        let p = peers.get(&to).ok_or_else(|| anyhow!("он уже не в сети"))?;
+        let _ = p.ctrl.send(Ctrl::SummonReply { id: id.chars().take(64).collect(), yes });
+        Ok(())
+    }
+
     // ---------- Файлы ----------
 
     /// Сохранить свой файл и отправить сообщение с ним.
@@ -1191,6 +1229,27 @@ impl Net {
                         self.emit("groups", self.groups());
                     }
                 }
+                Ok(Ctrl::Summon { id, group, game }) => {
+                    if self.in_group(&group, &id_of(&conn)) && self.in_group(&group, &self.me()) {
+                        let group_name = self.groups().into_iter().find(|g| g.id == group).map(|g| g.name).unwrap_or_default();
+                        let nick = self.nick_of(&id_of(&conn));
+                        self.emit(
+                            "summon",
+                            serde_json::json!({
+                                "id": id.chars().take(64).collect::<String>(),
+                                "from": id_of(&conn).to_string(),
+                                "nick": nick,
+                                "group": group,
+                                "group_name": group_name,
+                                "game": game.map(|g| g.chars().take(40).collect::<String>()),
+                            }),
+                        );
+                    }
+                }
+                Ok(Ctrl::SummonReply { yes, .. }) => {
+                    let nick = self.nick_of(&id_of(&conn));
+                    self.emit("summon-reply", serde_json::json!({ "nick": nick, "yes": yes }));
+                }
                 Ok(Ctrl::Presence { voice, game }) => {
                     if let Some(p) = self.peers.write().unwrap().get_mut(&id) {
                         p.voice = voice.filter(|v| v.len() <= 64);
@@ -1221,6 +1280,10 @@ impl Net {
         }
         Ok(())
     }
+}
+
+fn id_of(conn: &Connection) -> PublicKey {
+    conn.remote_id()
 }
 
 /// Ссылки на гифки принимаем только с серверов Tenor: иначе по ссылке можно было бы следить за друзьями.

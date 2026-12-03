@@ -208,6 +208,15 @@ async fn access_and_voice() {
     assert!(mac.send_gif(GENERAL, "https://evil.example/track.gif", "x").is_err());
     assert!(mac.send_gif(GENERAL, "https://media.tenor.com/abc/x.gif", "кот").is_ok());
 
+    // Призыв «Зайди, заебал»: зовём весь «Общий», Жека отвечает «Да».
+    let n = mac.summon(GENERAL).unwrap();
+    assert_eq!(n, 2, "позвали Жеку и ПК");
+    wait_for("Жеке пришёл призыв", 5, || has_event(&log_z2, "summon", |v| v["nick"] == "Валерон")).await;
+    let sid = log_z2.lock().unwrap().iter().find(|(n, _)| n == "summon").unwrap().1["id"].as_str().unwrap().to_string();
+    zheka.summon_reply(&mac.id(), &sid, true).unwrap();
+    wait_for("Валера получил ответ «да»", 5, || has_event(&log_mac, "summon-reply", |v| v["yes"] == true && v["nick"] == "Жека")).await;
+    assert!(zheka.summon(&cs.id).is_err(), "звать можно только в свою группу");
+
     // Голос по каналам: ПК не в голосе, ему голос Валеры не идёт; Жека в «Общем» слышит.
     pc.set_voice(None).unwrap();
     zheka.set_voice(Some(GENERAL.into())).unwrap();

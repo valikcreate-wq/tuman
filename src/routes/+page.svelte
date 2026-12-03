@@ -126,6 +126,22 @@
   // Громкость друзей для меня (0..2) и открытая карточка друга
   let volumes: Record<string, number> = $state({});
   let card: Peer | null = $state(null);
+  // Объёмный звук: где звучит друг
+  let spatialOn = $state(false);
+  let positions: Record<string, number> = $state({});
+  $effect(() => {
+    if (card && inTauri) {
+      invoke<{ spatial: boolean; positions: Record<string, number> }>("get_extras").then((e) => {
+        spatialOn = e.spatial;
+        positions = e.positions;
+      });
+    }
+  });
+  async function setPos(id: string, pos: number) {
+    positions[id] = pos;
+    await invoke("set_position", { id, pos });
+  }
+  const DIRS = ["Спереди", "Спереди справа", "Справа", "Сзади справа", "Сзади", "Сзади слева", "Слева", "Спереди слева"];
   async function setVolume(id: string, v: number) {
     volumes[id] = v;
     if (inTauri) await invoke("set_volume", { id, volume: v });
@@ -400,6 +416,10 @@
             <button class="join-voice" onclick={() => setVoiceGroup(current)}>
               {voiceGroup ? `Перейти в голос «${cur.name}»` : "Войти в голос"}
             </button>
+          {:else}
+            <button class="join-voice soft" title="Всем в группе придёт окно «Зайди, заебал» (клавиша F9)" onclick={() => invoke("summon")}>
+              Позвать всех · F9
+            </button>
           {/if}
         </div>
 
@@ -602,7 +622,16 @@
           <button class="primary" onclick={() => setVolume(live.id, vol === 0 ? 1 : 0)}>{vol === 0 ? "Включить звук" : "Заглушить"}</button>
           {#if vol !== 1 && vol !== 0}<button class="primary soft" onclick={() => setVolume(live.id, 1)}>Сбросить до 100%</button>{/if}
         </div>
-        <p>Это меняет громкость только у тебя, {live.nick} ничего не заметит.</p>
+        {#if spatialOn}
+          <div class="range-head"><span>Откуда звучит</span><span>{positions[live.id] != null && positions[live.id] < 8 ? DIRS[positions[live.id]] : "По центру"}</span></div>
+          <div class="compass" role="group" aria-label="Откуда звучит {live.nick}">
+            {#each DIRS as d, i}
+              <button class="dir" class:on={positions[live.id] === i} style:transform={`rotate(${i * 45}deg) translateY(-62px) rotate(${-i * 45}deg)`} title={d} aria-label={d} onclick={() => setPos(live.id, i)}></button>
+            {/each}
+            <button class="center" class:on={positions[live.id] == null || positions[live.id] >= 8} title="По центру" onclick={() => setPos(live.id, 255)}>Ты</button>
+          </div>
+        {/if}
+        <p>Это меняет звук только у тебя, {live.nick} ничего не заметит.</p>
       </div>
     </div>
   {/if}
@@ -899,6 +928,49 @@
     max-width: 90%;
     max-height: 90%;
     border-radius: 12px;
+  }
+  .join-voice.soft {
+    background: var(--panel);
+    color: var(--text);
+  }
+  .compass {
+    position: relative;
+    width: 160px;
+    height: 160px;
+    margin: 4px auto 0;
+    border-radius: 50%;
+    border: 1px dashed var(--line2);
+  }
+  .dir,
+  .center {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    border: 0;
+    cursor: pointer;
+  }
+  .dir {
+    width: 22px;
+    height: 22px;
+    margin: -11px 0 0 -11px;
+    border-radius: 50%;
+    background: var(--panel);
+    box-shadow: inset 0 0 0 1px var(--line2);
+  }
+  .center {
+    width: 44px;
+    height: 44px;
+    margin: -22px 0 0 -22px;
+    border-radius: 50%;
+    background: var(--panel);
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .dir.on,
+  .center.on {
+    background: var(--accent);
+    color: var(--on-accent);
   }
   .join-voice {
     margin-top: 12px;

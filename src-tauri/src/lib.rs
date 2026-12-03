@@ -5,7 +5,7 @@ pub mod blobs;
 pub mod chat;
 pub mod game;
 pub mod net;
-mod ptt;
+pub mod keys;
 
 use std::{
     path::PathBuf,
@@ -50,6 +50,37 @@ struct Settings {
     /// Свои игры: имя процесса → название
     #[serde(default)]
     games_extra: Vec<(String, String)>,
+    /// Длина клипа, сек: 15, 30 или 60
+    #[serde(default = "default_clip")]
+    clip_secs: u32,
+    /// Оверлей «кто говорит» поверх игры
+    #[serde(default)]
+    overlay: bool,
+    /// Объёмный звук и позиции друзей (0..8)
+    #[serde(default)]
+    spatial: bool,
+    #[serde(default)]
+    positions: std::collections::HashMap<String, u8>,
+    /// Саундборд
+    #[serde(default)]
+    sounds: Vec<SoundCfg>,
+    #[serde(default = "default_board_volume")]
+    board_volume: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct SoundCfg {
+    id: String,
+    name: String,
+    ext: String,
+    key: Option<String>,
+}
+
+fn default_clip() -> u32 {
+    30
+}
+fn default_board_volume() -> f32 {
+    0.8
 }
 
 fn yes() -> bool {
@@ -61,6 +92,7 @@ fn default_voice() -> Option<String> {
 }
 
 struct Core {
+    keys: keys::Bindings,
     /// Окно без фокуса (или спрятано) с этого момента
     unfocused_since: Mutex<Option<Instant>>,
     /// Окно закрыто из-за игры: вернуть, когда игра закончится
@@ -87,6 +119,16 @@ impl Core {
                 let nick = self.settings.lock().unwrap().nick.clone();
                 let h = app.clone();
                 let events: net::EventSink = Arc::new(move |name, payload| {
+                    match name {
+                        "summon" => open_summon_window(&h, &payload),
+                        "summon-reply" => {
+                            let nick = payload["nick"].as_str().unwrap_or("?");
+                            let text = if payload["yes"].as_bool() == Some(true) { format!("{nick}: да, захожу") } else { format!("{nick}: не сейчас") };
+                            notify_if_hidden(&h, "Ответ на призыв", &text);
+                            let _ = h.emit("toast", text);
+                        }
+                        _ => {}
+                    }
                     let _ = h.emit(name, payload);
                 });
                 let admin_pub = admin_public().map_err(|e| e.to_string())?;
@@ -422,6 +464,300 @@ fn set_volume(core: State<'_, Arc<Core>>, id: String, volume: f32) -> Result<(),
     Ok(())
 }
 
+// ---------- Шаг 11: клипы, призыв, оверлей, саундборд, объёмный звук ----------
+
+/// Системное уведомление, если окна Тумана сейчас не видно (например, идёт игра).
+fn notify_if_hidden(app: &AppHandle, title: &str, body: &str) {
+    let visible = app.get_webview_window("main").and_then(|w| w.is_visible().ok()).unwrap_or(false);
+    if !visible {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
+
+/// Маленькое окно призыва: прозрачное, без рамки, поверх всего, справа сверху. Само закроется через 30 сек.
+fn open_summon_window(app: &AppHandle, payload: &serde_json::Value) {
+    let id: String = payload["id"].as_str().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric()).take(32).collect();
+    let data = data_encoding::BASE64URL_NOPAD.encode(payload.to_string().as_bytes());
+    let nick = payload["nick"].as_str().unwrap_or("?").to_string();
+    let game = payload["game"].as_str().map(|g| format!(" в {g}")).unwrap_or_default();
+    // В эксклюзивном полноэкранном режиме окна поверх игры не видны: дублируем уведомлением.
+    {
+        use tauri_plugin_notification::NotificationExt;
+        let in_game = app.try_state::<Arc<Core>>().and_then(|c| c.net.get().and_then(|n| n.playing())).is_some();
+        if in_game {
+            let _ = app.notification().builder().title("Зайди, заебал").body(format!("{nick} зовёт{game}")).show();
+        }
+    }
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let (w, h) = (380.0, 190.0);
+        let (x, y) = a
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| {
+                let s = m.scale_factor();
+                (m.size().width as f64 / s - w - 20.0, 20.0)
+            })
+            .unwrap_or((40.0, 40.0));
+        let url = tauri::WebviewUrl::App(format!("index.html?view=summon&d={data}").into());
+        let r = WebviewWindowBuilder::new(&a, format!("summon-{id}"), url)
+            .title("Призыв")
+            .inner_size(w, h)
+            .position(x, y)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(false)
+            .build();
+        if let Err(e) = r {
+            eprintln!("[призыв] окно: {e}");
+        }
+    });
+}
+
+/// Оверлей «кто говорит»: прозрачный, поверх всего, слева сверху, клики проходят насквозь.
+fn set_overlay(app: &AppHandle, on: bool) {
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let existing = a.get_webview_window("overlay");
+        match (on, existing) {
+            (true, None) => {
+                let url = tauri::WebviewUrl::App("index.html?view=overlay".into());
+                match WebviewWindowBuilder::new(&a, "overlay", url)
+                    .title("Кто говорит")
+                    .inner_size(260.0, 320.0)
+                    .position(16.0, 16.0)
+                    .decorations(false)
+                    .transparent(true)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .resizable(false)
+                    .shadow(false)
+                    .focused(false)
+                    .build()
+                {
+                    Ok(w) => {
+                        let _ = w.set_ignore_cursor_events(true);
+                    }
+                    Err(e) => eprintln!("[оверлей] {e}"),
+                }
+            }
+            (false, Some(w)) => {
+                let _ = w.destroy();
+            }
+            _ => {}
+        }
+    });
+}
+
+fn clip_path(app: &AppHandle) -> PathBuf {
+    let base = app.path().video_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let dir = base.join("Туман").join("Клипы");
+    let name = chrono::Local::now().format("%d-%m %H-%M").to_string();
+    let mut p = dir.join(format!("{name}.ogg"));
+    let mut i = 2;
+    while p.exists() {
+        p = dir.join(format!("{name} ({i}).ogg"));
+        i += 1;
+    }
+    p
+}
+
+fn save_clip_now(app: &AppHandle, core: &Core) {
+    let path = clip_path(app);
+    let (title, text) = match core.audio.save_clip(&path) {
+        Ok(secs) => ("Клип сохранён", format!("{:.0} сек: {}", secs, path.display())),
+        Err(e) => ("Клип не сохранён", e.to_string()),
+    };
+    let _ = app.emit("toast", format!("{title}. {text}"));
+    notify_if_hidden(app, title, &text);
+}
+
+fn summon_now(app: &AppHandle, core: &Core) {
+    let Some(net) = core.net.get() else { return };
+    let group = net.voice_group().unwrap_or_else(|| chat::GENERAL.into());
+    let text = match net.summon(&group) {
+        Ok(0) => "Сейчас некого звать: никого нет в сети".to_string(),
+        Ok(n) => format!("Позвал {n} чел."),
+        Err(e) => e.to_string(),
+    };
+    let _ = app.emit("toast", text.clone());
+    notify_if_hidden(app, "Призыв", &text);
+}
+
+fn sound_file(core: &Core, s: &SoundCfg) -> PathBuf {
+    core.data_dir.join("sounds").join(format!("{}.{}", s.id, s.ext))
+}
+
+fn play_sound_now(core: &Core, id: &str) -> Result<(), String> {
+    let s = core.settings.lock().unwrap().sounds.iter().find(|s| s.id == id).cloned().ok_or("нет такого звука")?;
+    let bytes = std::fs::read(sound_file(core, &s)).map_err(err)?;
+    let pcm = audio::decode_sound(bytes, &s.ext).map_err(|e| e.to_string())?;
+    core.audio.play_board(&pcm);
+    Ok(())
+}
+
+fn refresh_keys(core: &Core) {
+    let s = core.settings.lock().unwrap();
+    let mut list = keys::default_bindings();
+    for snd in &s.sounds {
+        if let Some(k) = &snd.key {
+            list.push((k.clone(), keys::Action::Sound(snd.id.clone())));
+        }
+    }
+    *core.keys.write().unwrap() = list;
+}
+
+#[derive(Serialize)]
+struct Extras {
+    clip_secs: u32,
+    overlay: bool,
+    spatial: bool,
+    positions: std::collections::HashMap<String, u8>,
+    board_volume: f32,
+    sounds: Vec<SoundView>,
+    sound_keys: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct SoundView {
+    id: String,
+    name: String,
+    key: Option<String>,
+}
+
+#[tauri::command]
+fn get_extras(core: State<'_, Arc<Core>>) -> Extras {
+    let s = core.settings.lock().unwrap();
+    Extras {
+        clip_secs: s.clip_secs,
+        overlay: s.overlay,
+        spatial: s.spatial,
+        positions: s.positions.clone(),
+        board_volume: s.board_volume,
+        sounds: s.sounds.iter().map(|x| SoundView { id: x.id.clone(), name: x.name.clone(), key: x.key.clone() }).collect(),
+        sound_keys: keys::SOUND_KEYS.to_vec(),
+    }
+}
+
+#[tauri::command]
+fn set_extras(app: AppHandle, core: State<'_, Arc<Core>>, clip_secs: u32, overlay: bool, spatial: bool, board_volume: f32) {
+    let clip_secs = if [15, 30, 60].contains(&clip_secs) { clip_secs } else { 30 };
+    {
+        let mut s = core.settings.lock().unwrap();
+        s.clip_secs = clip_secs;
+        s.overlay = overlay;
+        s.spatial = spatial;
+        s.board_volume = board_volume.clamp(0.0, 1.5);
+    }
+    core.save();
+    core.audio.set_clip_seconds(clip_secs);
+    core.audio.set_spatial(spatial);
+    core.audio.set_board_gain(board_volume);
+    set_overlay(&app, overlay);
+}
+
+/// Где звучит друг в объёмном звуке: 0..7 по кругу, 255 = по центру.
+#[tauri::command]
+fn set_position(core: State<'_, Arc<Core>>, id: String, pos: u8) -> Result<(), String> {
+    let key: iroh::PublicKey = id.parse().map_err(|_| "неверный ключ".to_string())?;
+    core.audio.set_position(*key.as_bytes(), pos);
+    core.settings.lock().unwrap().positions.insert(id, if pos < 8 { pos } else { audio::NO_POSITION });
+    core.save();
+    Ok(())
+}
+
+#[tauri::command]
+fn save_clip(app: AppHandle, core: State<'_, Arc<Core>>) {
+    save_clip_now(&app, &core);
+}
+
+#[tauri::command]
+fn summon(app: AppHandle, core: State<'_, Arc<Core>>) {
+    summon_now(&app, &core);
+}
+
+#[tauri::command]
+async fn summon_reply(app: AppHandle, core: State<'_, Arc<Core>>, to: String, id: String, yes: bool) -> Result<(), String> {
+    core.net(&app).await?.summon_reply(&to, &id, yes).map_err(|e| e.to_string())
+}
+
+/// Добавить звук в саундборд. Тело: байты файла; имя в заголовке.
+#[tauri::command]
+fn add_sound(core: State<'_, Arc<Core>>, request: tauri::ipc::Request<'_>) -> Result<SoundView, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("файл не дошёл".into()) };
+    if core.settings.lock().unwrap().sounds.len() >= 12 {
+        return Err("звуков уже 12, удали какой-нибудь".into());
+    }
+    if bytes.len() > 5 * 1024 * 1024 {
+        return Err("файл слишком большой".into());
+    }
+    let name = header(&request, "x-name");
+    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+    if !["mp3", "wav", "ogg"].contains(&ext.as_str()) {
+        return Err("подходят только mp3, wav и ogg".into());
+    }
+    // Проверяем сразу: читается ли и не длиннее ли 5 секунд.
+    audio::decode_sound(bytes.clone(), &ext).map_err(|e| e.to_string())?;
+    let id = chat::random_id();
+    let dir = core.data_dir.join("sounds");
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    std::fs::write(dir.join(format!("{id}.{ext}")), bytes).map_err(err)?;
+    let title: String = name.rsplit_once('.').map(|x| x.0).unwrap_or(&name).chars().take(24).collect();
+    let s = SoundCfg { id: id.clone(), name: title.clone(), ext, key: None };
+    core.settings.lock().unwrap().sounds.push(s);
+    core.save();
+    Ok(SoundView { id, name: title, key: None })
+}
+
+#[tauri::command]
+fn remove_sound(core: State<'_, Arc<Core>>, id: String) {
+    let removed = {
+        let mut s = core.settings.lock().unwrap();
+        let pos = s.sounds.iter().position(|x| x.id == id);
+        pos.map(|i| s.sounds.remove(i))
+    };
+    if let Some(snd) = removed {
+        let _ = std::fs::remove_file(sound_file(&core, &snd));
+    }
+    core.save();
+    refresh_keys(&core);
+}
+
+#[tauri::command]
+fn set_sound_key(core: State<'_, Arc<Core>>, id: String, key: Option<String>) -> Result<(), String> {
+    if let Some(k) = &key {
+        if !keys::SOUND_KEYS.contains(&k.as_str()) {
+            return Err("эту клавишу назначить нельзя".into());
+        }
+    }
+    {
+        let mut s = core.settings.lock().unwrap();
+        // Одна клавиша = один звук.
+        for x in s.sounds.iter_mut() {
+            if x.key == key && key.is_some() {
+                x.key = None;
+            }
+        }
+        if let Some(x) = s.sounds.iter_mut().find(|x| x.id == id) {
+            x.key = key;
+        }
+    }
+    core.save();
+    refresh_keys(&core);
+    Ok(())
+}
+
+#[tauri::command]
+fn play_sound(core: State<'_, Arc<Core>>, id: String) -> Result<(), String> {
+    play_sound_now(&core, &id)
+}
+
 /// Показать главное окно (из трея). Если его выгрузили, создать заново (меньше секунды).
 fn show_main(app: &AppHandle) {
     if let Some(core) = app.try_state::<Arc<Core>>() {
@@ -528,6 +864,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = data_dir(&handle);
@@ -545,6 +882,7 @@ pub fn run() {
                 }
             }
             let core = Arc::new(Core {
+                keys: Arc::new(std::sync::RwLock::new(keys::default_bindings())),
                 unfocused_since: Mutex::new(None),
                 closed_for_game: AtomicBool::new(false),
                 first_window: AtomicBool::new(true),
@@ -570,7 +908,32 @@ pub fn run() {
                 }
             });
 
-            ptt::start(core_audio);
+            // Шаг 11: настройки звука и оверлея из прошлого запуска.
+            core.audio.set_clip_seconds(settings.clip_secs);
+            core.audio.set_spatial(settings.spatial);
+            core.audio.set_board_gain(settings.board_volume);
+            for (id, pos) in &settings.positions {
+                if let Ok(k) = id.parse::<iroh::PublicKey>() {
+                    core.audio.set_position(*k.as_bytes(), *pos);
+                }
+            }
+            if settings.overlay {
+                set_overlay(&handle, true);
+            }
+            refresh_keys(&core);
+            let (h2, c2) = (handle.clone(), core.clone());
+            keys::start(
+                core_audio,
+                core.keys.clone(),
+                Arc::new(move |action| match action {
+                    keys::Action::Clip => save_clip_now(&h2, &c2),
+                    keys::Action::Summon => summon_now(&h2, &c2),
+                    keys::Action::Sound(id) => {
+                        let _ = play_sound_now(&c2, &id);
+                    }
+                    keys::Action::Ptt => {}
+                }),
+            );
             start_game_watch(handle.clone(), core.clone(), settings.games_extra.clone());
 
             setup_tray(&handle)?;
@@ -618,6 +981,16 @@ pub fn run() {
             mic_test,
             mic_test_state,
             set_volume,
+            get_extras,
+            set_extras,
+            set_position,
+            save_clip,
+            summon,
+            summon_reply,
+            add_sound,
+            remove_sound,
+            set_sound_key,
+            play_sound,
             read_theme_file,
             send_chat,
             list_messages,
