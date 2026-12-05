@@ -226,6 +226,11 @@ async fn access_and_voice() {
     wait_for("Валера получил ответ «да»", 5, || has_event(&log_mac, "summon-reply", |v| v["yes"] == true && v["nick"] == "Жека")).await;
     assert!(zheka.summon(&cs.id).is_err(), "звать можно только в свою группу");
 
+    // «Сообщить о баге»: отчёт Жеки доходит до админа, и только до него.
+    let n = zheka.report_bug("не слышно Дамира", "строка журнала".into()).unwrap();
+    assert_eq!(n, 2, "ушло на оба компа админа");
+    wait_for("отчёт о баге у Валеры", 5, || has_event(&log_mac, "bug-report", |v| v["text"] == "не слышно Дамира" && v["nick"] == "Жека")).await;
+
     // Голос по каналам: ПК не в голосе, ему голос Валеры не идёт; Жека в «Общем» слышит.
     pc.set_voice(None).unwrap();
     zheka.set_voice(Some(GENERAL.into())).unwrap();

@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
 
 use crate::{
-    audio::Audio,
+    audio::{Audio, Cue},
     auth::{self, Cert, Config, Invites, Revocation, Roster, SignedCert, SignedConfig, SignedRevocation},
     chat::{self, Attachment, Group, Msg, SignedGroup, SignedMsg, Store, GENERAL},
     blobs::{self, Blobs},
@@ -65,6 +65,11 @@ enum Ctrl {
     SummonReply {
         id: String,
         yes: bool,
+    },
+    /// «Сообщить о баге»: комментарий и журнал, идёт только админу
+    BugReport {
+        text: String,
+        log: String,
     },
     Presence {
         voice: Option<String>,
@@ -258,7 +263,7 @@ impl Net {
                     }
                     .await;
                     if let Err(e) = res {
-                        eprintln!("[net] входящее: {e:#}");
+                        crate::tlog!("[net] входящее: {e:#}");
                     }
                 });
             }
@@ -547,7 +552,7 @@ impl Net {
             let n = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = n.run_conn(conn, send, recv, true, Some((nick, token))).await {
-                    eprintln!("[net] заявка: {e:#}");
+                    crate::tlog!("[net] заявка: {e:#}");
                 }
             });
             Ok(())
@@ -813,6 +818,24 @@ impl Net {
         Ok(())
     }
 
+    // ---------- Сообщить о баге ----------
+
+    /// Отправить журнал админам, кто сейчас в сети. Вернёт, скольким ушло.
+    pub fn report_bug(&self, text: &str, log: String) -> Result<usize> {
+        let roster = self.roster.read().unwrap();
+        let mut n = 0;
+        for (id, p) in self.peers.read().unwrap().iter() {
+            if roster.cert_of(id).is_some_and(|c| c.cert.admin) {
+                let _ = p.ctrl.send(Ctrl::BugReport { text: text.chars().take(2000).collect(), log: log.clone() });
+                n += 1;
+            }
+        }
+        if n == 0 {
+            bail!("админ сейчас не в сети, отправь, когда он зайдёт");
+        }
+        Ok(n)
+    }
+
     // ---------- Файлы ----------
 
     /// Сохранить свой файл и отправить сообщение с ним.
@@ -914,8 +937,13 @@ impl Net {
                 bail!("ты не в этой группе");
             }
         }
+        let was = self.my_voice.read().unwrap().clone();
         *self.my_voice.write().unwrap() = gid.clone();
         self.audio.set_in_voice(gid.is_some());
+        if was != gid {
+            self.audio.cue(if gid.is_some() { Cue::Join } else { Cue::Leave });
+            crate::tlog!("[голос] мой канал: {:?}", gid);
+        }
         self.send_presence();
         Ok(())
     }
@@ -1302,13 +1330,32 @@ impl Net {
                         );
                     }
                 }
+                Ok(Ctrl::BugReport { text, log }) => {
+                    if self.is_admin() {
+                        let nick = self.nick_of(&id_of(&conn));
+                        let log: String = log.chars().take(600_000).collect();
+                        self.emit("bug-report", serde_json::json!({ "nick": nick, "text": text, "log": log }));
+                    }
+                }
                 Ok(Ctrl::SummonReply { yes, .. }) => {
                     let nick = self.nick_of(&id_of(&conn));
                     self.emit("summon-reply", serde_json::json!({ "nick": nick, "yes": yes }));
                 }
                 Ok(Ctrl::Presence { voice, game, faceit }) => {
+                    let mine = self.voice_group();
                     if let Some(p) = self.peers.write().unwrap().get_mut(&id) {
-                        p.voice = voice.filter(|v| v.len() <= 64);
+                        let voice = voice.filter(|v| v.len() <= 64);
+                        // Звук «зашёл/вышел», если это мой голосовой канал.
+                        if mine.is_some() && p.voice != voice {
+                            if voice == mine {
+                                self.audio.cue(Cue::Join);
+                                crate::tlog!("[голос] {} зашёл в канал", p.nick);
+                            } else if p.voice == mine {
+                                self.audio.cue(Cue::Leave);
+                                crate::tlog!("[голос] {} вышел из канала", p.nick);
+                            }
+                        }
+                        p.voice = voice;
                         p.game = game.filter(|g| g.name.chars().count() <= 40);
                         p.faceit = faceit.filter(|f| f.nick.len() <= 32 && f.last5.len() <= 5);
                     }
@@ -1320,17 +1367,18 @@ impl Net {
 
         voice.abort();
         files.abort();
-        let still_ours = {
+        let removed_voice = {
             let mut peers = self.peers.write().unwrap();
             match peers.get(&id) {
-                Some(p) if p.conn.stable_id() == conn.stable_id() => {
-                    peers.remove(&id);
-                    true
-                }
-                _ => false,
+                Some(p) if p.conn.stable_id() == conn.stable_id() => Some(peers.remove(&id).and_then(|p| p.voice)),
+                _ => None,
             }
         };
-        if still_ours {
+        if let Some(v) = &removed_voice {
+            crate::tlog!("[сеть] {nick} отключился");
+            if v.is_some() && *v == self.voice_group() {
+                self.audio.cue(Cue::Leave);
+            }
             self.audio.remove_peer(id.as_bytes());
             self.emit("members", self.members());
             self.redial.notify_one();

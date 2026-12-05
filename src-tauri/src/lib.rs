@@ -8,6 +8,7 @@ pub mod game;
 pub mod gifs;
 pub mod net;
 pub mod keys;
+pub mod logs;
 
 use std::{
     path::PathBuf,
@@ -40,6 +41,11 @@ struct Settings {
     /// Режим задержки: минимальная (как TeamSpeak), обычная, устойчивая
     #[serde(default)]
     latency: audio::Latency,
+    /// Автогромкость микрофона и звуки событий
+    #[serde(default = "yes")]
+    agc: bool,
+    #[serde(default = "yes")]
+    cues: bool,
     /// Громкость друзей для меня: ключ компа → 0.0..2.0
     #[serde(default)]
     volumes: std::collections::HashMap<String, f32>,
@@ -138,6 +144,10 @@ impl Core {
                 let events: net::EventSink = Arc::new(move |name, payload| {
                     match name {
                         "summon" => open_summon_window(&h, &payload),
+                        "bug-report" => {
+                            save_bug_report(&h, &payload);
+                            return;
+                        }
                         "summon-reply" => {
                             let nick = payload["nick"].as_str().unwrap_or("?");
                             let text = if payload["yes"].as_bool() == Some(true) { format!("{nick}: да, захожу") } else { format!("{nick}: не сейчас") };
@@ -197,6 +207,8 @@ struct Me {
     open_mic: bool,
     noise: audio::Noise,
     latency: audio::Latency,
+    agc: bool,
+    cues: bool,
     volumes: std::collections::HashMap<String, f32>,
     voice: Option<String>,
     muted: bool,
@@ -209,7 +221,7 @@ struct Me {
 async fn get_me(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Me, String> {
     let net = core.net(&app).await?;
     let s = core.settings.lock().unwrap().clone();
-    Ok(Me { state: net.state(), open_mic: s.open_mic, noise: s.noise, latency: s.latency, volumes: s.volumes, voice: net.voice_group(), muted: core.audio.is_muted(), deafened: core.audio.is_deafened(), input: s.input, output: s.output })
+    Ok(Me { state: net.state(), open_mic: s.open_mic, noise: s.noise, latency: s.latency, agc: s.agc, cues: s.cues, volumes: s.volumes, voice: net.voice_group(), muted: core.audio.is_muted(), deafened: core.audio.is_deafened(), input: s.input, output: s.output })
 }
 
 fn clean_nick(nick: &str) -> Result<String, String> {
@@ -392,6 +404,9 @@ async fn set_devices(core: State<'_, Arc<Core>>, input: Option<String>, output: 
 #[tauri::command]
 fn set_voice(core: State<'_, Arc<Core>>, open_mic: bool, muted: bool, deafened: bool) {
     core.audio.set_open_mic(open_mic);
+    if core.audio.is_muted() != muted {
+        core.audio.cue(if muted { audio::Cue::Mute } else { audio::Cue::Unmute });
+    }
     core.audio.set_muted(muted);
     core.audio.set_deafened(deafened);
     core.settings.lock().unwrap().open_mic = open_mic;
@@ -471,6 +486,30 @@ fn set_noise(core: State<'_, Arc<Core>>, level: audio::Noise) {
     core.save();
 }
 
+/// «Сообщить о баге»: комментарий + журнал за сегодня и вчера уходят админу.
+#[tauri::command]
+async fn report_bug(app: AppHandle, core: State<'_, Arc<Core>>, text: String) -> Result<usize, String> {
+    crate::tlog!("[баг] отправляю отчёт: {}", text.chars().take(200).collect::<String>());
+    let log = logs::tail(500_000);
+    core.net(&app).await?.report_bug(&text, log).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mic_level(core: State<'_, Arc<Core>>) -> f32 {
+    core.audio.mic_level()
+}
+
+#[tauri::command]
+fn set_voice_extras(core: State<'_, Arc<Core>>, agc: bool, cues: bool) {
+    core.audio.set_agc(agc);
+    core.audio.set_cues(cues);
+    let mut s = core.settings.lock().unwrap();
+    s.agc = agc;
+    s.cues = cues;
+    drop(s);
+    core.save();
+}
+
 #[tauri::command]
 fn set_latency(core: State<'_, Arc<Core>>, mode: audio::Latency) {
     core.audio.set_latency(mode);
@@ -500,6 +539,23 @@ fn set_volume(core: State<'_, Arc<Core>>, id: String, volume: f32) -> Result<(),
 }
 
 // ---------- Шаг 11: клипы, призыв, оверлей, саундборд, объёмный звук ----------
+
+/// Админу пришёл отчёт о баге: сохранить в Загрузки/Туман/Баги и показать уведомление.
+fn save_bug_report(app: &AppHandle, p: &serde_json::Value) {
+    let nick: String = p["nick"].as_str().unwrap_or("кто-то").chars().filter(|c| c.is_alphanumeric() || *c == ' ').take(24).collect();
+    let dir = app.path().download_dir().unwrap_or_else(|_| PathBuf::from(".")).join("Туман").join("Баги");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{} {}.txt", nick, chrono::Local::now().format("%d-%m %H-%M")));
+    let body = format!("От: {nick}\nКомментарий: {}\n\n{}", p["text"].as_str().unwrap_or(""), p["log"].as_str().unwrap_or(""));
+    let text = match std::fs::write(&path, body) {
+        Ok(_) => format!("{nick} прислал отчёт о баге: {}", path.display()),
+        Err(e) => format!("Отчёт от {nick} не сохранился: {e}"),
+    };
+    crate::tlog!("[баг] {text}");
+    let _ = app.emit("toast", text.clone());
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app.notification().builder().title("Отчёт о баге").body(text).show();
+}
 
 /// Системное уведомление, если окна Тумана сейчас не видно (например, идёт игра).
 fn notify_if_hidden(app: &AppHandle, title: &str, body: &str) {
@@ -550,7 +606,7 @@ fn open_summon_window(app: &AppHandle, payload: &serde_json::Value) {
             .focused(false)
             .build();
         if let Err(e) = r {
-            eprintln!("[призыв] окно: {e}");
+            crate::tlog!("[призыв] окно: {e}");
         }
     });
 }
@@ -579,7 +635,7 @@ fn set_overlay(app: &AppHandle, on: bool) {
                     Ok(w) => {
                         let _ = w.set_ignore_cursor_events(true);
                     }
-                    Err(e) => eprintln!("[оверлей] {e}"),
+                    Err(e) => crate::tlog!("[оверлей] {e}"),
                 }
             }
             (false, Some(w)) => {
@@ -667,7 +723,7 @@ fn refresh_faceit(core: Arc<Core>, force: bool) {
                 core.save();
                 net.set_faceit(Some(stats));
             }
-            Err(e) => eprintln!("[faceit] {e:#}"),
+            Err(e) => crate::tlog!("[faceit] {e:#}"),
         }
     });
 }
@@ -899,9 +955,9 @@ fn show_main(app: &AppHandle) {
     match WebviewWindowBuilder::from_config(app, &cfg).and_then(|b| b.build()) {
         Ok(w) => {
             let _ = w.set_focus();
-            eprintln!("[окно] создано заново");
+            crate::tlog!("[окно] создано заново");
         }
-        Err(e) => eprintln!("[окно] не удалось создать: {e}"),
+        Err(e) => crate::tlog!("[окно] не удалось создать: {e}"),
     }
 }
 
@@ -909,7 +965,7 @@ fn show_main(app: &AppHandle) {
 fn unload_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.destroy();
-        eprintln!("[окно] выгружено, работают ядро и трей");
+        crate::tlog!("[окно] выгружено, работают ядро и трей");
     }
 }
 
@@ -1003,6 +1059,8 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = data_dir(&handle);
+            logs::init(&dir);
+            crate::tlog!("[старт] Туман {}", app.package_info().version);
             let settings: Settings = std::fs::read(dir.join("settings.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
@@ -1012,6 +1070,8 @@ pub fn run() {
             audio.set_open_mic(settings.open_mic);
             audio.set_noise(settings.noise);
             audio.set_latency(settings.latency);
+            audio.set_agc(settings.agc);
+            audio.set_cues(settings.cues);
             for (id, v) in &settings.volumes {
                 if let Ok(k) = id.parse::<iroh::PublicKey>() {
                     audio.set_volume(*k.as_bytes(), *v);
@@ -1034,14 +1094,14 @@ pub fn run() {
             // Звук и сеть запускаем сразу, не дожидаясь интерфейса.
             std::thread::spawn(move || {
                 if let Err(e) = audio.set_devices(settings.input, settings.output) {
-                    eprintln!("[audio] старт: {e:#}");
+                    crate::tlog!("[audio] старт: {e:#}");
                 }
             });
             let h = handle.clone();
             let c = core.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = c.net(&h).await {
-                    eprintln!("[net] старт: {e}");
+                    crate::tlog!("[net] старт: {e}");
                     return;
                 }
                 // Пусть сеть сперва найдёт друзей и получит ключ FACEIT от админа.
@@ -1138,6 +1198,9 @@ pub fn run() {
             set_game_settings,
             mic_test,
             set_latency,
+            report_bug,
+            mic_level,
+            set_voice_extras,
             mic_test_state,
             set_volume,
             get_extras,

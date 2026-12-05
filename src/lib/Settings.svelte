@@ -87,6 +87,32 @@
   let nickDraft = $state("");
   let noise = $state("mid");
   let latency = $state("min");
+  let agc = $state(true);
+  let cues = $state(true);
+  let level = $state(0);
+  let bugText = $state("");
+  let bugBusy = $state(false);
+  async function saveVoiceExtras() {
+    if (inTauri) await invoke("set_voice_extras", { agc, cues });
+  }
+  async function sendBug() {
+    bugBusy = true;
+    try {
+      await invoke("report_bug", { text: bugText });
+      bugText = "";
+      say("Отчёт ушёл админу, спасибо");
+    } catch (err) {
+      say(String(err));
+    } finally {
+      bugBusy = false;
+    }
+  }
+  // Индикатор микрофона: опрашиваем, только пока открыта вкладка «Звук».
+  $effect(() => {
+    if (tab !== "audio" || !inTauri) return;
+    const t = setInterval(async () => (level = await invoke<number>("mic_level")), 80);
+    return () => clearInterval(t);
+  });
   async function setLatency(mode: string) {
     latency = mode;
     if (inTauri) await invoke("set_latency", { mode });
@@ -172,8 +198,10 @@
   onMount(async () => {
     if (!inTauri) return;
     devices = await invoke<Devices>("list_devices");
-    const me = await invoke<{ input: string | null; output: string | null; noise: string; latency: string }>("get_me");
+    const me = await invoke<{ input: string | null; output: string | null; noise: string; latency: string; agc: boolean; cues: boolean }>("get_me");
     latency = me.latency;
+    agc = me.agc;
+    cues = me.cues;
     inputDev = me.input ?? "";
     outputDev = me.output ?? "";
     noise = me.noise;
@@ -364,6 +392,7 @@
         {/if}
 
         <label class="label" for="in-dev">Микрофон</label>
+        <div class="meter" aria-label="Громкость микрофона"><span style:width="{Math.round(level * 100)}%"></span></div>
         <select id="in-dev" class="field" bind:value={inputDev} onchange={applyDevices}>
           <option value="">Как в системе</option>
           {#each devices.inputs as d}<option value={d}>{d}</option>{/each}
@@ -406,6 +435,9 @@
         </div>
         <div class="hint">Убирает вентилятор, клавиатуру, шум улицы. Сильный может немного «срезать» тихий голос.</div>
 
+        <label class="check"><input type="checkbox" bind:checked={agc} onchange={saveVoiceExtras} /> Автогромкость: подтягивать тихий микрофон</label>
+        <label class="check"><input type="checkbox" bind:checked={cues} onchange={saveVoiceExtras} /> Звуки: кто зашёл и вышел, микрофон вкл/выкл</label>
+
         <div class="label">Проверить себя</div>
         <div class="row">
           <button class="btn acc" onclick={micTest} disabled={!inTauri || !!testState}>
@@ -417,6 +449,13 @@
         <div class="label">Игры</div>
         <label class="check"><input type="checkbox" bind:checked={gameMode} onchange={saveGame} /> Игровой режим: в игре окно Тумана закрывается целиком</label>
         <label class="check"><input type="checkbox" bind:checked={unloadIdle} onchange={saveGame} /> Освобождать память, когда Туман минуту свёрнут в трей</label>
+
+        <div class="label">Что-то не работает?</div>
+        <textarea class="field" rows="2" bind:value={bugText} placeholder="Коротко: что случилось и когда"></textarea>
+        <div class="row">
+          <button class="btn" disabled={!inTauri || bugBusy} onclick={sendBug}>{bugBusy ? "Отправляю..." : "Сообщить о баге"}</button>
+        </div>
+        <div class="hint">Админу уйдёт твой комментарий и журнал Тумана за сегодня и вчера (без переписки и без звука).</div>
 
         <div class="label">Окно</div>
         <label class="check"><input type="checkbox" bind:checked={closeToTray} onchange={saveGame} /> Крестик сворачивает Туман в трей (голос продолжает работать)</label>
@@ -787,6 +826,19 @@
     font-size: 12px;
     font-weight: 700;
     padding: 0;
+  }
+  .meter {
+    height: 6px;
+    margin-bottom: 8px;
+    border-radius: 3px;
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .meter span {
+    display: block;
+    height: 100%;
+    background: linear-gradient(90deg, var(--ok), var(--accent) 75%, var(--danger));
+    transition: width 0.08s linear;
   }
   .keys {
     display: flex;

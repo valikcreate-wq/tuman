@@ -142,6 +142,14 @@ struct Spatial {
 
 /// Направление 0..8: 0 спереди, 2 справа, 4 сзади, 6 слева (по часовой стрелке через 45°).
 pub const NO_POSITION: u8 = 255;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Cue {
+    Join,
+    Leave,
+    Mute,
+    Unmute,
+}
 const MAX_ITD: f32 = 0.0006 * RATE as f32;
 
 impl Spatial {
@@ -320,6 +328,15 @@ struct Shared {
     transmitting: AtomicBool,
     in_voice: AtomicBool,
     latency: AtomicU8,
+    /// Устройство пропало или сменилось: звуковой поток надо пересоздать
+    restart: AtomicBool,
+    /// Громкость микрофона для индикатора, 0..1 (f32 в битах)
+    mic_level: AtomicU32,
+    /// Автогромкость микрофона
+    agc: AtomicBool,
+    /// Звуки событий (вход, выход, микрофон): только себе
+    cues: Mutex<VecDeque<f32>>,
+    cues_on: AtomicBool,
     noise: AtomicU8,
     test: Mutex<MicTest>,
     volumes: Mutex<HashMap<[u8; 32], f32>>,
@@ -371,6 +388,9 @@ pub struct MicChain {
     enc_mode: Latency,
     seq: u32,
     hang: u32,
+    /// Автогромкость: средняя громкость речи и текущее усиление
+    agc_env: f32,
+    agc_gain: f32,
     packet: [u8; 1500],
     half_in: [f32; nnnoiseless::FRAME_SIZE],
     half_out: [f32; nnnoiseless::FRAME_SIZE],
@@ -384,6 +404,8 @@ impl MicChain {
             enc_mode: Latency::Min,
             seq: 0,
             hang: 0,
+            agc_env: 0.0,
+            agc_gain: 1.0,
             packet: [0; 1500],
             half_in: [0.0; nnnoiseless::FRAME_SIZE],
             half_out: [0.0; nnnoiseless::FRAME_SIZE],
@@ -392,6 +414,14 @@ impl MicChain {
 
     /// Обработать 20 мс. Вернёт голосовой пакет, если сейчас нужно передавать.
     fn process(&mut self, sh: &Shared, frame: &mut [f32]) -> Option<Bytes> {
+        // Индикатор громкости: считаем всегда, это почти ничего не стоит.
+        let rms = (frame.iter().map(|x| x * x).sum::<f32>() / frame.len().max(1) as f32).sqrt();
+        let level = ((20.0 * rms.max(1e-5).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
+        let prev = f32::from_bits(sh.mic_level.load(Ordering::Relaxed));
+        // Быстро вверх, плавно вниз: так индикатор не дёргается.
+        let shown = if level > prev { level } else { prev * 0.9 + level * 0.1 };
+        sh.mic_level.store(shown.to_bits(), Ordering::Relaxed);
+
         let voice_mode = sh.open_mic.load(Ordering::Relaxed);
         let silent = sh.muted.load(Ordering::Relaxed)
             || sh.deafened.load(Ordering::Relaxed)
@@ -459,6 +489,22 @@ impl MicChain {
             // Во время проверки друзьям ничего не уходит.
             sh.transmitting.store(false, Ordering::Relaxed);
             return None;
+        }
+
+        // Автогромкость: тихий голос подтягиваем до нормального уровня (до 4 раз).
+        // Подстраиваемся только на речи, чтобы не раздувать тишину и шум.
+        if sh.agc.load(Ordering::Relaxed) && gate {
+            let r = (frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32).sqrt();
+            if r > 0.003 {
+                self.agc_env = if self.agc_env == 0.0 { r } else { self.agc_env * 0.98 + r * 0.02 };
+                let want = (0.08 / self.agc_env).clamp(0.7, 4.0);
+                self.agc_gain += (want - self.agc_gain) * 0.05;
+            }
+            if (self.agc_gain - 1.0).abs() > 0.01 {
+                for s in frame.iter_mut() {
+                    *s = (*s * self.agc_gain).clamp(-0.98, 0.98);
+                }
+            }
         }
 
         // Голос молчит, а звук саундборда играет: передаём только его.
@@ -530,6 +576,11 @@ impl Audio {
             transmitting: AtomicBool::new(false),
             in_voice: AtomicBool::new(true),
             latency: AtomicU8::new(0),
+            restart: AtomicBool::new(false),
+            mic_level: AtomicU32::new(0),
+            agc: AtomicBool::new(true),
+            cues: Mutex::new(VecDeque::new()),
+            cues_on: AtomicBool::new(true),
             noise: AtomicU8::new(2),
             test: Mutex::new(MicTest::Idle),
             volumes: Mutex::new(HashMap::new()),
@@ -644,6 +695,43 @@ impl Audio {
         peers.get(id).map(|p| FRAME_MS + 10 + 20 + p.buffer_ms())
     }
 
+    /// Короткий звук события, только себе в наушники.
+    pub fn cue(&self, c: Cue) {
+        if !self.shared.cues_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let notes: &[f32] = match c {
+            Cue::Join => &[660.0, 880.0],
+            Cue::Leave => &[880.0, 587.0],
+            Cue::Mute => &[392.0],
+            Cue::Unmute => &[587.0],
+        };
+        let mut q = self.shared.cues.lock().unwrap();
+        if q.len() > RATE as usize {
+            return; // не копим очередь писков
+        }
+        for &f in notes {
+            let n = RATE as usize * 70 / 1000;
+            for i in 0..n {
+                let t = i as f32 / RATE as f32;
+                // Плавно нарастает и затухает: без щелчков.
+                let env = (i as f32 / 240.0).min(1.0) * (1.0 - i as f32 / n as f32);
+                q.push_back((t * f * std::f32::consts::TAU).sin() * 0.12 * env);
+            }
+        }
+    }
+    pub fn set_cues(&self, on: bool) {
+        self.shared.cues_on.store(on, Ordering::Relaxed);
+    }
+
+    /// Громкость микрофона 0..1 для индикатора.
+    pub fn mic_level(&self) -> f32 {
+        f32::from_bits(self.shared.mic_level.load(Ordering::Relaxed))
+    }
+    pub fn set_agc(&self, on: bool) {
+        self.shared.agc.store(on, Ordering::Relaxed);
+    }
+
     pub fn set_noise(&self, n: Noise) {
         self.shared.noise.store(n as u8, Ordering::Relaxed);
     }
@@ -723,23 +811,69 @@ fn audio_thread(shared: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
     // Потоки живут, пока лежат в этих переменных.
     let mut input: Option<Stream> = None;
     let mut output: Option<Stream> = None;
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            Cmd::SetDevices { input: in_name, output: out_name, reply } => {
-                // Сначала закрываем старые потоки, потом открываем новые.
-                drop(input.take());
-                drop(output.take());
-                let res = (|| -> Result<()> {
-                    output = Some(build_output(&shared, out_name.as_deref())?);
-                    input = Some(build_input(&shared, in_name.as_deref())?);
-                    Ok(())
-                })();
+    let mut names: (Option<String>, Option<String>) = (None, None);
+    let mut started = false;
+    // Какие устройства «по умолчанию» были при запуске: если Windows переключит, пойдём следом.
+    let mut defaults = default_names();
+
+    let open = |input: &mut Option<Stream>, output: &mut Option<Stream>, names: &(Option<String>, Option<String>)| -> Result<()> {
+        // Сначала закрываем старые потоки, потом открываем новые.
+        drop(input.take());
+        drop(output.take());
+        *output = Some(build_output(&shared, names.1.as_deref())?);
+        *input = Some(build_input(&shared, names.0.as_deref())?);
+        Ok(())
+    };
+
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Cmd::SetDevices { input: in_name, output: out_name, reply }) => {
+                names = (in_name, out_name);
+                let res = open(&mut input, &mut output, &names);
+                started = true;
                 if let Err(e) = &res {
-                    eprintln!("[audio] {e:#}");
+                    crate::tlog!("[audio] {e:#}");
                 }
+                defaults = default_names();
                 let _ = reply.send(res);
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !started {
+                    continue;
+                }
+                let now = default_names();
+                let follow_default = (names.0.is_none() && now.0 != defaults.0) || (names.1.is_none() && now.1 != defaults.1);
+                let broken = shared.restart.swap(false, Ordering::Relaxed);
+                if broken || follow_default || input.is_none() || output.is_none() {
+                    crate::tlog!("[audio] перезапуск звука: {}", if broken { "устройство пропало" } else if follow_default { "сменилось устройство по умолчанию" } else { "повторная попытка" });
+                    defaults = now;
+                    // Выбранное устройство пропало: пока его нет, берём системное.
+                    let res = open(&mut input, &mut output, &names).or_else(|_| open(&mut input, &mut output, &(None, None)));
+                    if let Err(e) = res {
+                        crate::tlog!("[audio] перезапуск не удался: {e:#}");
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+}
+
+fn default_names() -> (Option<String>, Option<String>) {
+    let host = cpal::default_host();
+    (host.default_input_device().map(|d| d.to_string()), host.default_output_device().map(|d| d.to_string()))
+}
+
+/// Ошибка звукового потока: если устройство пропало или сменилось, просим перезапуск.
+fn stream_error(shared: &Arc<Shared>, what: &str, e: cpal::Error) {
+    use cpal::ErrorKind as K;
+    match e.kind() {
+        K::Xrun => {}
+        K::DeviceNotAvailable | K::DeviceChanged | K::BackendError => {
+            crate::tlog!("[audio] {what}: {e}, перезапускаю");
+            shared.restart.store(true, Ordering::Relaxed);
+        }
+        _ => crate::tlog!("[audio] {what}: {e}"),
     }
 }
 
@@ -796,14 +930,14 @@ fn build_input(shared: &Arc<Shared>, name: Option<&str>) -> Result<Stream> {
     let sup = dev.default_input_config()?;
     let mut cfg: StreamConfig = sup.config();
     cfg.buffer_size = small_buffer(sup.buffer_size(), cfg.sample_rate);
-    eprintln!("[audio] микрофон: {dev} ({} Гц, {} кан.)", cfg.sample_rate, cfg.channels);
+    crate::tlog!("[audio] микрофон: {dev} ({} Гц, {} кан.)", cfg.sample_rate, cfg.channels);
     let build = |cfg: StreamConfig| match sup.sample_format() {
         SampleFormat::F32 => input_stream::<f32>(&dev, cfg, shared.clone()),
         SampleFormat::I16 => input_stream::<i16>(&dev, cfg, shared.clone()),
         f => Err(anyhow!("микрофон отдаёт неподдерживаемый формат {f:?}")),
     };
     build(cfg.clone()).or_else(|e| {
-        eprintln!("[audio] маленький буфер микрофона не принят ({e}), беру обычный");
+        crate::tlog!("[audio] маленький буфер микрофона не принят ({e}), беру обычный");
         build(StreamConfig { buffer_size: cpal::BufferSize::Default, ..cfg })
     })
 }
@@ -818,6 +952,7 @@ where
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
     let mut pcm: Vec<f32> = Vec::with_capacity(FRAME * 4);
     let mut chain = MicChain::new()?;
+    let shared_err = shared.clone();
 
     let stream = dev.build_input_stream::<T, _, _>(
         cfg,
@@ -840,7 +975,10 @@ where
             }
             pcm.drain(..off);
         },
-        |e| eprintln!("[audio] ошибка микрофона: {e}"),
+        {
+            let sh = shared_err.clone();
+            move |e| stream_error(&sh, "ошибка микрофона", e)
+        },
         None,
     )?;
     stream.play()?;
@@ -852,14 +990,14 @@ fn build_output(shared: &Arc<Shared>, name: Option<&str>) -> Result<Stream> {
     let sup = dev.default_output_config()?;
     let mut cfg: StreamConfig = sup.config();
     cfg.buffer_size = small_buffer(sup.buffer_size(), cfg.sample_rate);
-    eprintln!("[audio] вывод: {dev} ({} Гц, {} кан.)", cfg.sample_rate, cfg.channels);
+    crate::tlog!("[audio] вывод: {dev} ({} Гц, {} кан.)", cfg.sample_rate, cfg.channels);
     let build = |cfg: StreamConfig| match sup.sample_format() {
         SampleFormat::F32 => output_stream::<f32>(&dev, cfg, shared.clone()),
         SampleFormat::I16 => output_stream::<i16>(&dev, cfg, shared.clone()),
         f => Err(anyhow!("устройство вывода ждёт неподдерживаемый формат {f:?}")),
     };
     build(cfg.clone()).or_else(|e| {
-        eprintln!("[audio] маленький буфер вывода не принят ({e}), беру обычный");
+        crate::tlog!("[audio] маленький буфер вывода не принят ({e}), беру обычный");
         build(StreamConfig { buffer_size: cpal::BufferSize::Default, ..cfg })
     })
 }
@@ -874,6 +1012,7 @@ where
     let mut ready_l: Vec<f32> = Vec::with_capacity(8192);
     let mut ready_r: Vec<f32> = Vec::with_capacity(8192);
     let mut mix = Mixer::default();
+    let shared_err = shared.clone();
 
     let stream = dev.build_output_stream::<T, _, _>(
         cfg,
@@ -900,7 +1039,10 @@ where
             ready_l.drain(..frames);
             ready_r.drain(..frames.min(ready_r.len()));
         },
-        |e| eprintln!("[audio] ошибка вывода: {e}"),
+        {
+            let sh = shared_err.clone();
+            move |e| stream_error(&sh, "ошибка вывода", e)
+        },
         None,
     )?;
     stream.play()?;
@@ -948,6 +1090,18 @@ impl Mixer {
             for c in self.clip.iter_mut() {
                 match m.pop_front() {
                     Some(s) => *c += s,
+                    None => break,
+                }
+            }
+        }
+        // Звуки событий себе в уши (даже если звук друзей выключен).
+        if let Ok(mut q) = sh.cues.lock() {
+            for i in 0..FRAME {
+                match q.pop_front() {
+                    Some(s) => {
+                        self.l[i] += s;
+                        self.r[i] += s;
+                    }
                     None => break,
                 }
             }
@@ -1141,6 +1295,23 @@ mod tests {
         let mut out = [0f32; FRAME];
         let played = (0..8).filter(|_| p.pull(&mut out, Latency::Min)).count();
         assert_eq!(played, 8, "4 куска по 20 мс = 8 кусков по 10 мс");
+    }
+
+    #[test]
+    fn agc_lifts_quiet_voice() {
+        let sh = shared();
+        sh.ptt.store(true, Ordering::Relaxed);
+        sh.noise.store(Noise::Off as u8, Ordering::Relaxed);
+        let mut chain = MicChain::new().unwrap();
+        let mut last = 0f32;
+        for f in 0..200 {
+            let mut frame: Vec<f32> = (0..FRAME).map(|k| ((f * FRAME + k) as f32 * 0.06).sin() * 0.02).collect();
+            chain.process(&sh, &mut frame);
+            last = (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+        }
+        println!("тихий голос 0.014 → после автогромкости {last:.3}");
+        assert!(last > 0.04, "тихий голос стал громче");
+        assert!(f32::from_bits(sh.mic_level.load(Ordering::Relaxed)) > 0.1, "индикатор видит голос");
     }
 
     #[test]
