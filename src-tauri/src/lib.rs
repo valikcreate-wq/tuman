@@ -37,6 +37,9 @@ struct Settings {
     open_mic: bool,
     #[serde(default)]
     noise: audio::Noise,
+    /// Режим задержки: минимальная (как TeamSpeak), обычная, устойчивая
+    #[serde(default)]
+    latency: audio::Latency,
     /// Громкость друзей для меня: ключ компа → 0.0..2.0
     #[serde(default)]
     volumes: std::collections::HashMap<String, f32>,
@@ -193,6 +196,7 @@ struct Me {
     state: StateView,
     open_mic: bool,
     noise: audio::Noise,
+    latency: audio::Latency,
     volumes: std::collections::HashMap<String, f32>,
     voice: Option<String>,
     muted: bool,
@@ -205,7 +209,7 @@ struct Me {
 async fn get_me(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Me, String> {
     let net = core.net(&app).await?;
     let s = core.settings.lock().unwrap().clone();
-    Ok(Me { state: net.state(), open_mic: s.open_mic, noise: s.noise, volumes: s.volumes, voice: net.voice_group(), muted: core.audio.is_muted(), deafened: core.audio.is_deafened(), input: s.input, output: s.output })
+    Ok(Me { state: net.state(), open_mic: s.open_mic, noise: s.noise, latency: s.latency, volumes: s.volumes, voice: net.voice_group(), muted: core.audio.is_muted(), deafened: core.audio.is_deafened(), input: s.input, output: s.output })
 }
 
 fn clean_nick(nick: &str) -> Result<String, String> {
@@ -464,6 +468,13 @@ fn set_game_settings(core: State<'_, Arc<Core>>, game_mode: bool, unload_idle: b
 fn set_noise(core: State<'_, Arc<Core>>, level: audio::Noise) {
     core.audio.set_noise(level);
     core.settings.lock().unwrap().noise = level;
+    core.save();
+}
+
+#[tauri::command]
+fn set_latency(core: State<'_, Arc<Core>>, mode: audio::Latency) {
+    core.audio.set_latency(mode);
+    core.settings.lock().unwrap().latency = mode;
     core.save();
 }
 
@@ -1000,6 +1011,7 @@ pub fn run() {
             let audio = Audio::new();
             audio.set_open_mic(settings.open_mic);
             audio.set_noise(settings.noise);
+            audio.set_latency(settings.latency);
             for (id, v) in &settings.volumes {
                 if let Ok(k) = id.parse::<iroh::PublicKey>() {
                     audio.set_volume(*k.as_bytes(), *v);
@@ -1125,6 +1137,7 @@ pub fn run() {
             get_game_settings,
             set_game_settings,
             mic_test,
+            set_latency,
             mic_test_state,
             set_volume,
             get_extras,

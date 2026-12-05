@@ -86,6 +86,11 @@
   let outputDev = $state("");
   let nickDraft = $state("");
   let noise = $state("mid");
+  let latency = $state("min");
+  async function setLatency(mode: string) {
+    latency = mode;
+    if (inTauri) await invoke("set_latency", { mode });
+  }
   // Шаг 11
   type Sound = { id: string; name: string; key: string | null };
   let ex = $state({ clip_secs: 30, overlay: false, spatial: false, board_volume: 0.8 });
@@ -167,7 +172,8 @@
   onMount(async () => {
     if (!inTauri) return;
     devices = await invoke<Devices>("list_devices");
-    const me = await invoke<{ input: string | null; output: string | null; noise: string }>("get_me");
+    const me = await invoke<{ input: string | null; output: string | null; noise: string; latency: string }>("get_me");
+    latency = me.latency;
     inputDev = me.input ?? "";
     outputDev = me.output ?? "";
     noise = me.noise;
@@ -375,6 +381,21 @@
         </div>
         <div class="hint">
           {openMic ? "Микрофон включается сам, когда ты говоришь. Шум вентилятора и клавиатуры его не включает." : "Говоришь, пока держишь V. Буква В/М при этом печатается как обычно."}
+        </div>
+
+        <div class="label">Задержка голоса</div>
+        <div class="seg">
+          {#each [["min", "Минимальная"], ["normal", "Обычная"], ["stable", "Устойчивая"]] as [id, label]}
+            <button class:on={latency === id} onclick={() => setLatency(id)}>{label}</button>
+          {/each}
+        </div>
+        <div class="hint">
+          {latency === "min"
+            ? "Как в TeamSpeak: голос доходит почти сразу. Если у друга плохой интернет, звук может похрипывать: тогда выбери «Обычная»."
+            : latency === "normal"
+              ? "Чуть больше запас и защита от потерь пакетов. Для обычного домашнего интернета."
+              : "Для плохого или мобильного интернета: задержка больше, зато без рывков."}
+          Шумодав добавляет 10 мс: в режиме «Минимальная» его можно выключить, если микрофон и так тихий.
         </div>
 
         <div class="label">Шумодав</div>

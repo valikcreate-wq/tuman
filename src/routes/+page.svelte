@@ -13,7 +13,7 @@
 
   type Playing = { name: string; since: number };
   type Faceit = { nick: string; level: number; elo: number; delta: number | null; last5: boolean[] };
-  type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean; voice: string | null; game?: Playing | null; faceit?: Faceit | null };
+  type Peer = { id: string; nick: string; speaking: boolean; ping_ms: number | null; relay: boolean; voice: string | null; game?: Playing | null; faceit?: Faceit | null; voice_ms?: number | null };
   function gameText(g: Playing | null | undefined) {
     if (!g) return "";
     const min = Math.max(0, Math.round((Date.now() - g.since) / 60000));
@@ -615,7 +615,7 @@
           <div>
             <h2>{live.nick}</h2>
             <div class="m-status">
-              {#if live.ping_ms != null}Пинг {live.ping_ms} мс · {live.relay ? "через релей" : "напрямую"}{:else}Связь устанавливается{/if}
+              {#if live.ping_ms != null}Пинг {live.ping_ms} мс · {live.relay ? "через релей" : "напрямую"}{#if live.voice_ms != null} · голос ≈ {live.voice_ms} мс{/if}{:else}Связь устанавливается{/if}
             </div>
           </div>
         </div>

@@ -88,6 +88,8 @@ pub struct PeerView {
     pub voice: Option<String>,
     pub game: Option<Playing>,
     pub faceit: Option<FaceitStats>,
+    /// Примерная задержка голоса «изо рта в ухо», мс: обработка + половина пинга
+    pub voice_ms: Option<u32>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1006,6 +1008,9 @@ impl Net {
                     nick: p.nick.clone(),
                     speaking: self.audio.is_speaking(id.as_bytes()),
                     ping_ms: sel.as_ref().map(|x| x.rtt().as_millis() as u32),
+                    voice_ms: sel.as_ref().and_then(|x| {
+                        self.audio.voice_delay_ms(id.as_bytes()).map(|d| d + x.rtt().as_millis() as u32 / 2)
+                    }),
                     relay: sel.map(|x| x.is_relay()).unwrap_or(true),
                     voice: p.voice.clone(),
                     game: p.game.clone(),

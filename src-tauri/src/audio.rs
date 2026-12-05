@@ -25,12 +25,39 @@ use serde::Serialize;
 
 pub const RATE: u32 = 48_000;
 /// 20 мс при 48 кГц.
-pub const FRAME: usize = 960;
-/// Сколько кадров копим перед началом воспроизведения (60 мс).
-const JITTER_TARGET: usize = 3;
-/// Если накопилось больше (120 мс), догоняем, выкидывая старое.
-const JITTER_MAX: usize = 6;
-/// Сколько после последнего пакета человек считается говорящим.
+/// 10 мс при 48 кГц. Меньше кусок = меньше задержка (было 20 мс).
+pub const FRAME: usize = 480;
+pub const FRAME_MS: u32 = 10;
+/// Режим задержки: 0 минимальная (как TeamSpeak), 1 обычная, 2 устойчивая (плохой интернет).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Latency {
+    #[default]
+    Min,
+    Normal,
+    Stable,
+}
+
+impl Latency {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Latency::Normal,
+            2 => Latency::Stable,
+            _ => Latency::Min,
+        }
+    }
+    /// Минимальный запас против рывков, в кадрах по 10 мс.
+    fn base_frames(self) -> usize {
+        match self {
+            Latency::Min => 1,
+            Latency::Normal => 3,
+            Latency::Stable => 6,
+        }
+    }
+}
+
+/// Больше этого запас не растёт даже при очень плохой сети (150 мс).
+const JITTER_CAP: usize = 15;
 const SPEAKING_HOLD: Duration = Duration::from_millis(300);
 
 type VoiceSink = Arc<dyn Fn(Bytes) + Send + Sync>;
@@ -83,7 +110,7 @@ enum MicTest {
 }
 
 /// После того как голос стих, микрофон держится ещё 300 мс, чтобы не обрубать концы слов.
-const VAD_HANG_FRAMES: u32 = 15;
+const VAD_HANG_FRAMES: u32 = 30;
 
 /// Звук одного друга.
 struct PeerAudio {
@@ -94,6 +121,14 @@ struct PeerAudio {
     last_packet: Option<Instant>,
     volume: f32,
     space: Spatial,
+    /// Насколько неровно приходят пакеты, мс (сглаженное). По нему подстраивается запас.
+    jitter_ms: f32,
+    last_arrival: Option<Instant>,
+    /// Текущий запас против рывков, кадров
+    target: usize,
+    /// Раскодированный звук, который ещё не проигран (старые версии шлют куски по 20 мс)
+    pending: VecDeque<f32>,
+    dec_buf: Vec<f32>,
 }
 
 /// Объёмный звук (SPEC 3.2): панорама равной мощности, задержка до 0,6 мс между ушами,
@@ -181,6 +216,11 @@ impl PeerAudio {
             last_packet: None,
             volume: 1.0,
             space: Spatial::default(),
+            jitter_ms: 0.0,
+            last_arrival: None,
+            target: 1,
+            pending: VecDeque::new(),
+            dec_buf: vec![0.0; 5760],
         })
     }
 
@@ -191,24 +231,56 @@ impl PeerAudio {
             }
         }
         self.jitter.insert(seq, payload);
-        self.last_packet = Some(Instant::now());
+        let now = Instant::now();
+        // Неровность прихода: насколько промежуток между пакетами отличается от 10 мс.
+        // Паузы в речи (больше 200 мс) не считаем.
+        if let Some(prev) = self.last_arrival {
+            let gap = now.duration_since(prev).as_secs_f32() * 1000.0;
+            if gap < 200.0 {
+                let d = (gap - FRAME_MS as f32).abs();
+                self.jitter_ms = self.jitter_ms * 0.97 + d * 0.03;
+            }
+        }
+        self.last_arrival = Some(now);
+        self.last_packet = Some(now);
         // Защита от бесконечного роста, если вывод звука стоит.
         while self.jitter.len() > 50 {
             self.jitter.pop_first();
         }
     }
 
-    /// Достать следующие 20 мс. `false`, если сейчас этому человеку нечего играть.
-    fn pull(&mut self, out: &mut [f32; FRAME]) -> bool {
+    /// Запас против рывков: минимум по режиму + столько, сколько требует неровность сети.
+    fn update_target(&mut self, mode: Latency) {
+        let extra = (self.jitter_ms * 2.0 / FRAME_MS as f32).ceil() as usize;
+        self.target = (mode.base_frames() + extra).clamp(mode.base_frames(), JITTER_CAP);
+    }
+
+    /// Задержка буфера сейчас, мс.
+    fn buffer_ms(&self) -> u32 {
+        self.target as u32 * FRAME_MS
+    }
+
+    /// Достать следующие 10 мс. `false`, если сейчас этому человеку нечего играть.
+    fn pull(&mut self, out: &mut [f32; FRAME], mode: Latency) -> bool {
+        // Остаток длинного куска от прошлого раза.
+        if self.pending.len() >= FRAME {
+            for (o, s) in out.iter_mut().zip(self.pending.drain(..FRAME)) {
+                *o = s;
+            }
+            return true;
+        }
+        self.update_target(mode);
         if self.buffering {
-            if self.jitter.len() < JITTER_TARGET {
+            if self.jitter.len() < self.target {
                 return false;
             }
             self.buffering = false;
             self.next_seq = self.jitter.keys().next().copied();
         }
-        if self.jitter.len() > JITTER_MAX {
-            while self.jitter.len() > JITTER_TARGET {
+        // Накопилось лишнее (сеть притормозила, потом выплюнула пачку): догоняем,
+        // иначе задержка так и останется большой.
+        if self.jitter.len() > self.target + 3 {
+            while self.jitter.len() > self.target {
                 self.jitter.pop_first();
             }
             self.next_seq = self.jitter.keys().next().copied();
@@ -218,17 +290,24 @@ impl PeerAudio {
             return false;
         };
         let decoded = if let Some(pkt) = self.jitter.remove(&seq) {
-            self.decoder.decode_float(&pkt, out, false)
+            self.decoder.decode_float(&pkt, &mut self.dec_buf, false)
         } else if self.jitter.is_empty() {
             // Человек замолчал или сеть встала: ждём новую порцию.
             self.buffering = true;
             return false;
         } else {
             // Пакет потерялся: Opus сам «дорисует» кусок.
-            self.decoder.decode_float(&[], out, false)
+            self.decoder.decode_float(&[], &mut self.dec_buf[..FRAME], false)
         };
         self.next_seq = Some(seq.wrapping_add(1));
-        matches!(decoded, Ok(n) if n == FRAME)
+        let Ok(n) = decoded else { return false };
+        if n < FRAME {
+            return false;
+        }
+        out.copy_from_slice(&self.dec_buf[..FRAME]);
+        // Кусок длиннее 10 мс (друг на старой версии): остаток сыграем в следующий раз.
+        self.pending.extend(self.dec_buf[FRAME..n].iter().copied());
+        true
     }
 }
 
@@ -240,6 +319,7 @@ struct Shared {
     deafened: AtomicBool,
     transmitting: AtomicBool,
     in_voice: AtomicBool,
+    latency: AtomicU8,
     noise: AtomicU8,
     test: Mutex<MicTest>,
     volumes: Mutex<HashMap<[u8; 32], f32>>,
@@ -265,9 +345,30 @@ impl Shared {
 
 /// Обработка микрофона по кадрам 20 мс: шумодав → решение «передавать или нет» → Opus.
 /// Отдельно от cpal, чтобы проверять тестами без настоящего микрофона.
+/// Кодировщик под режим задержки.
+/// Минимальная: Opus «низкая задержка» (без заглядывания вперёд), 48 кбит/с, чистый голос.
+/// Обычная и устойчивая: режим для голоса с защитой от потерь (FEC), 32 кбит/с.
+fn make_encoder(mode: Latency) -> Result<opus::Encoder> {
+    Ok(match mode {
+        Latency::Min => {
+            let mut e = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay)?;
+            e.set_bitrate(opus::Bitrate::Bits(48_000))?;
+            e
+        }
+        _ => {
+            let mut e = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
+            e.set_bitrate(opus::Bitrate::Bits(32_000))?;
+            e.set_inband_fec(true)?;
+            e.set_packet_loss_perc(5)?;
+            e
+        }
+    })
+}
+
 pub struct MicChain {
     denoise: Box<nnnoiseless::DenoiseState<'static>>,
     enc: opus::Encoder,
+    enc_mode: Latency,
     seq: u32,
     hang: u32,
     packet: [u8; 1500],
@@ -277,13 +378,10 @@ pub struct MicChain {
 
 impl MicChain {
     pub fn new() -> Result<Self> {
-        let mut enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
-        enc.set_bitrate(opus::Bitrate::Bits(32_000))?;
-        enc.set_inband_fec(true)?;
-        enc.set_packet_loss_perc(5)?;
         Ok(Self {
             denoise: nnnoiseless::DenoiseState::new(),
-            enc,
+            enc: make_encoder(Latency::Min)?,
+            enc_mode: Latency::Min,
             seq: 0,
             hang: 0,
             packet: [0; 1500],
@@ -389,6 +487,13 @@ impl MicChain {
                 m.extend(frame.iter().copied());
             }
         }
+        let mode = Latency::from_u8(sh.latency.load(Ordering::Relaxed));
+        if mode != self.enc_mode {
+            if let Ok(e) = make_encoder(mode) {
+                self.enc = e;
+                self.enc_mode = mode;
+            }
+        }
         self.packet[..4].copy_from_slice(&self.seq.to_be_bytes());
         let n = self.enc.encode_float(frame, &mut self.packet[4..]).ok()?;
         self.seq = self.seq.wrapping_add(1);
@@ -424,6 +529,7 @@ impl Audio {
             deafened: AtomicBool::new(false),
             transmitting: AtomicBool::new(false),
             in_voice: AtomicBool::new(true),
+            latency: AtomicU8::new(0),
             noise: AtomicU8::new(2),
             test: Mutex::new(MicTest::Idle),
             volumes: Mutex::new(HashMap::new()),
@@ -527,6 +633,17 @@ impl Audio {
     pub fn set_in_voice(&self, on: bool) {
         self.shared.in_voice.store(on, Ordering::Relaxed);
     }
+    pub fn set_latency(&self, l: Latency) {
+        self.shared.latency.store(l as u8, Ordering::Relaxed);
+    }
+
+    /// Примерная задержка голоса друга «изо рта в ухо» без сети, мс:
+    /// его кусок 10 + шумодав 10 + его и мой буферы звуковой карты ~10+10 + мой запас против рывков.
+    pub fn voice_delay_ms(&self, id: &[u8; 32]) -> Option<u32> {
+        let peers = self.shared.peers.lock().unwrap();
+        peers.get(id).map(|p| FRAME_MS + 10 + 20 + p.buffer_ms())
+    }
+
     pub fn set_noise(&self, n: Noise) {
         self.shared.noise.store(n as u8, Ordering::Relaxed);
     }
@@ -665,16 +782,30 @@ impl Resampler {
     }
 }
 
+/// Маленький буфер звуковой карты: 10 мс (по умолчанию бывает 20–40). Если устройство не умеет, как есть.
+fn small_buffer(range: &cpal::SupportedBufferSize, rate: u32) -> cpal::BufferSize {
+    let want = rate / 100;
+    match range {
+        cpal::SupportedBufferSize::Range { min, max } => cpal::BufferSize::Fixed(want.clamp(*min, *max)),
+        cpal::SupportedBufferSize::Unknown => cpal::BufferSize::Fixed(want),
+    }
+}
+
 fn build_input(shared: &Arc<Shared>, name: Option<&str>) -> Result<Stream> {
     let dev = find_device(true, name)?;
     let sup = dev.default_input_config()?;
-    let cfg: StreamConfig = sup.config();
+    let mut cfg: StreamConfig = sup.config();
+    cfg.buffer_size = small_buffer(sup.buffer_size(), cfg.sample_rate);
     eprintln!("[audio] микрофон: {dev} ({} Гц, {} кан.)", cfg.sample_rate, cfg.channels);
-    match sup.sample_format() {
+    let build = |cfg: StreamConfig| match sup.sample_format() {
         SampleFormat::F32 => input_stream::<f32>(&dev, cfg, shared.clone()),
         SampleFormat::I16 => input_stream::<i16>(&dev, cfg, shared.clone()),
         f => Err(anyhow!("микрофон отдаёт неподдерживаемый формат {f:?}")),
-    }
+    };
+    build(cfg.clone()).or_else(|e| {
+        eprintln!("[audio] маленький буфер микрофона не принят ({e}), беру обычный");
+        build(StreamConfig { buffer_size: cpal::BufferSize::Default, ..cfg })
+    })
 }
 
 fn input_stream<T>(dev: &cpal::Device, cfg: StreamConfig, shared: Arc<Shared>) -> Result<Stream>
@@ -719,13 +850,18 @@ where
 fn build_output(shared: &Arc<Shared>, name: Option<&str>) -> Result<Stream> {
     let dev = find_device(false, name)?;
     let sup = dev.default_output_config()?;
-    let cfg: StreamConfig = sup.config();
+    let mut cfg: StreamConfig = sup.config();
+    cfg.buffer_size = small_buffer(sup.buffer_size(), cfg.sample_rate);
     eprintln!("[audio] вывод: {dev} ({} Гц, {} кан.)", cfg.sample_rate, cfg.channels);
-    match sup.sample_format() {
+    let build = |cfg: StreamConfig| match sup.sample_format() {
         SampleFormat::F32 => output_stream::<f32>(&dev, cfg, shared.clone()),
         SampleFormat::I16 => output_stream::<i16>(&dev, cfg, shared.clone()),
         f => Err(anyhow!("устройство вывода ждёт неподдерживаемый формат {f:?}")),
-    }
+    };
+    build(cfg.clone()).or_else(|e| {
+        eprintln!("[audio] маленький буфер вывода не принят ({e}), беру обычный");
+        build(StreamConfig { buffer_size: cpal::BufferSize::Default, ..cfg })
+    })
 }
 
 fn output_stream<T>(dev: &cpal::Device, cfg: StreamConfig, shared: Arc<Shared>) -> Result<Stream>
@@ -792,10 +928,11 @@ impl Mixer {
         self.clip.fill(0.0);
         let deaf = sh.deafened.load(Ordering::Relaxed);
         let spatial = sh.spatial_on.load(Ordering::Relaxed);
+        let mode = Latency::from_u8(sh.latency.load(Ordering::Relaxed));
         let positions = sh.positions.lock().map(|p| p.clone()).unwrap_or_default();
         if let Ok(mut peers) = sh.peers.lock() {
             for (id, p) in peers.iter_mut() {
-                if p.pull(&mut self.one) {
+                if p.pull(&mut self.one, mode) {
                     for (c, s) in self.clip.iter_mut().zip(self.one.iter()) {
                         *c += s;
                     }
@@ -968,30 +1105,69 @@ mod tests {
         let frames = encode_frames(10);
         let mut p = PeerAudio::new().unwrap();
         let mut out = [0f32; FRAME];
+        let mode = Latency::Stable; // запас 6 кадров: видно ожидание и перестановку
 
-        // Пока не накопилось 3 кадра, молчим.
-        p.push(0, frames[0].clone());
-        p.push(1, frames[1].clone());
-        assert!(!p.pull(&mut out));
-
-        // Пакеты пришли не по порядку, четвёртый потерялся.
-        p.push(5, frames[5].clone());
-        p.push(2, frames[2].clone());
-        p.push(4, frames[4].clone());
-        let mut played = 0;
-        for _ in 0..6 {
-            if p.pull(&mut out) {
-                played += 1;
-            }
+        // Пока не накопилось 6 кадров, молчим.
+        for i in [0, 1, 2] {
+            p.push(i, frames[i as usize].clone());
         }
-        // 0,1,2, потом 3 «дорисован», 4, 5 = шесть кадров подряд без дыр.
-        assert_eq!(played, 6);
-        let energy: f32 = out.iter().map(|x| x * x).sum();
-        assert!(energy > 1.0, "после декодирования должен быть звук");
+        assert!(!p.pull(&mut out, mode));
 
-        // Запоздавший пакет 3 уже не нужен.
-        p.push(3, frames[3].clone());
-        assert!(!p.pull(&mut out), "старое не играем, ждём новую порцию");
+        // Пакеты пришли не по порядку, пакет 5 потерялся.
+        for i in [7, 3, 4, 6] {
+            p.push(i, frames[i as usize].clone());
+        }
+        let played = (0..8).filter(|_| p.pull(&mut out, mode)).count();
+        // 0,1,2,3,4, потом 5 «дорисован», 6, 7 = восемь кадров подряд без дыр.
+        assert_eq!(played, 8);
+        let energy: f32 = out.iter().map(|x| x * x).sum();
+        assert!(energy > 0.5, "после декодирования должен быть звук");
+
+        // Запоздавший пакет 5 уже не нужен.
+        p.push(5, frames[5].clone());
+        assert!(!p.pull(&mut out, mode), "старое не играем, ждём новую порцию");
+    }
+
+    #[test]
+    fn understands_old_20ms_packets() {
+        let mut enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut buf = [0u8; 1500];
+        let mut p = PeerAudio::new().unwrap();
+        for i in 0..4u32 {
+            let pcm: Vec<f32> = (0..960).map(|k| ((i as usize * 960 + k) as f32 * 0.05).sin() * 0.3).collect();
+            let n = enc.encode_float(&pcm, &mut buf).unwrap();
+            p.push(i, Bytes::copy_from_slice(&buf[..n]));
+        }
+        let mut out = [0f32; FRAME];
+        let played = (0..8).filter(|_| p.pull(&mut out, Latency::Min)).count();
+        assert_eq!(played, 8, "4 куска по 20 мс = 8 кусков по 10 мс");
+    }
+
+    #[test]
+    fn min_latency_starts_with_one_frame_and_adapts() {
+        let frames = encode_frames(40);
+        let mut p = PeerAudio::new().unwrap();
+        let mut out = [0f32; FRAME];
+        // Ровная сеть: в режиме «Минимальная» играем, как только пришёл первый пакет (10 мс).
+        p.push(0, frames[0].clone());
+        assert!(p.pull(&mut out, Latency::Min));
+        assert_eq!(p.buffer_ms(), 10);
+
+        // Сеть задёргалась: запас сам растёт, но не выше 150 мс.
+        p.jitter_ms = 25.0;
+        p.update_target(Latency::Min);
+        assert!(p.target > 1 && p.target <= JITTER_CAP, "запас вырос до {}", p.target);
+        p.jitter_ms = 500.0;
+        p.update_target(Latency::Min);
+        assert_eq!(p.target, JITTER_CAP);
+
+        // Сеть выплюнула пачку: лишнее выкидываем, задержка не копится.
+        p.jitter_ms = 0.0;
+        for i in 1..20 {
+            p.push(i, frames[i as usize].clone());
+        }
+        p.pull(&mut out, Latency::Min);
+        assert!(p.jitter.len() <= 2, "осталось {} кадров запаса", p.jitter.len());
     }
 
     fn shared() -> Arc<Shared> {
@@ -1128,6 +1304,44 @@ mod tests {
         sh.muted.store(true, Ordering::Relaxed);
         a.play_board(&vec![0.3; FRAME * 3]);
         assert!(chain.process(&sh, &mut frame).is_none(), "микрофон выключен: и звуки не уходят");
+    }
+
+    /// Замер задержки всей цепочки без сети: щелчок на входе → когда он слышен на выходе.
+    #[test]
+    fn pipeline_delay() {
+        for (mode, noise) in [(Latency::Min, Noise::Mid), (Latency::Min, Noise::Off), (Latency::Normal, Noise::Mid)] {
+            let sh = shared();
+            sh.ptt.store(true, Ordering::Relaxed);
+            sh.noise.store(noise as u8, Ordering::Relaxed);
+            sh.latency.store(mode as u8, Ordering::Relaxed);
+            let mut chain = MicChain::new().unwrap();
+            let mut peer = PeerAudio::new().unwrap();
+            let mut out = [0f32; FRAME];
+            let mut heard_at = None;
+            let click_at = 20 * FRAME + 100; // щелчок на 200-й мс
+            // Тон вместо щелчка: шумодав пропускает голосоподобный звук, а не одиночный импульс.
+            let input = |i: usize| if i >= click_at && i < click_at + 4800 { ((i - click_at) as f32 * 0.06).sin() * 0.5 } else { 0.0 };
+            for f in 0..100 {
+                let mut frame: Vec<f32> = (0..FRAME).map(|k| input(f * FRAME + k)).collect();
+                if let Some(pkt) = chain.process(&sh, &mut frame) {
+                    let seq = u32::from_be_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
+                    peer.push(seq, pkt.slice(4..));
+                }
+                // Кадр уходит в сеть сразу и сразу же приходит (сеть = 0 мс).
+                if peer.pull(&mut out, mode) && heard_at.is_none() {
+                    if let Some(k) = out.iter().position(|x| x.abs() > 0.1) {
+                        heard_at = Some(f * FRAME + k);
+                    }
+                }
+            }
+            let heard = heard_at.expect("звук должен дойти");
+            // Плюс кусок, который копится до отправки: звук в начале куска ждёт его конца.
+            let ms = (heard - click_at) as f32 / 48.0 + FRAME_MS as f32;
+            println!("режим {mode:?}, шумодав {noise:?}: {ms:.1} мс от входа до выхода (без сети и звуковых карт)");
+            if mode == Latency::Min {
+                assert!(ms < 40.0, "{ms}");
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "tuman"
-version = "0.1.1"
+version = "0.2.0"
 description = "Туман: закрытый голосовой чат для друзей"
 authors = ["Валера"]
 edition = "2024"
@@ -32,7 +32,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 iroh = "1.6"
 bytes = "1"
 data-encoding = "2"
-cpal = "0.18"
+cpal = { version = "0.18", features = ["realtime"] }
 opus = "0.4"
 nnnoiseless = { version = "0.5", default-features = false }
 argon2 = "0.6"
