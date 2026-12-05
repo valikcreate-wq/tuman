@@ -230,8 +230,10 @@
     listen<Req[]>("requests", (e) => (requests = e.payload)).then((f) => offs.push(f));
     listen<Member[]>("members", (e) => (members = e.payload)).then((f) => offs.push(f));
 
-    invoke<StateV & { open_mic: boolean; volumes: Record<string, number>; voice: string | null }>("get_me")
+    invoke<StateV & { open_mic: boolean; volumes: Record<string, number>; voice: string | null; muted: boolean; deafened: boolean }>("get_me")
       .then((m) => {
+        muted = m.muted;
+        deafened = m.deafened;
         volumes = m.volumes ?? {};
         voiceGroup = m.voice;
         me = { id: m.id, nick: m.nick, member: m.member, admin: m.admin, join: m.join };
@@ -365,7 +367,7 @@
 
   const onlinePings = $derived(voicePeers.map((p) => p.ping_ms).filter((x): x is number => x != null));
   const avgPing = $derived(onlinePings.length ? Math.round(onlinePings.reduce((a, b) => a + b, 0) / onlinePings.length) : null);
-  const modeText = $derived(muted ? "Микрофон выключен" : deafened ? "Звук выключен" : openMic ? "Открытый микрофон" : "Push-to-talk · V");
+  const modeText = $derived(muted ? "Микрофон выключен" : deafened ? "Звук выключен" : openMic ? "По голосу" : "Push-to-talk · V");
 </script>
 
 <div class="app">
@@ -568,7 +570,7 @@
     <AccessPanel {requests} {members} onClose={() => (showAccess = false)} onError={say} />
   {/if}
 
-  {#if showGifs}<GifPicker onPick={pickGif} onClose={() => (showGifs = false)} />{/if}
+  {#if showGifs}<GifPicker admin={me.admin} onPick={pickGif} onClose={() => (showGifs = false)} />{/if}
 
   {#if viewer}
     <div class="modal-bg viewer" role="presentation" onclick={() => (viewer = "")}>

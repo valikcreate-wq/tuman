@@ -1,76 +1,78 @@
 <script lang="ts">
-  // Поиск гифок через Tenor (SPEC 3.4). Ключ бесплатный, хранится только у тебя.
-  type Gif = { id: string; preview: string; url: string; title: string };
-  let { onPick, onClose }: { onPick: (url: string, name: string) => void; onClose: () => void } = $props();
+  // Поиск гифок через Tenor. Запрос делает ядро Тумана, ключ общий: его вписывает админ.
+  import { invoke } from "@tauri-apps/api/core";
+  import { onMount } from "svelte";
 
-  let key = $state(localStorage.getItem("tuman-tenor-key") ?? "");
+  type Gif = { id: string; preview: string; url: string; title: string };
+  let { admin, onPick, onClose }: { admin: boolean; onPick: (url: string, name: string) => void; onClose: () => void } = $props();
+
+  let noKey = $state(false);
   let keyDraft = $state("");
   let q = $state("");
   let gifs: Gif[] = $state([]);
   let err = $state("");
   let busy = $state(false);
   let timer: ReturnType<typeof setTimeout>;
+  let seq = 0;
 
   async function search() {
+    const my = ++seq;
     err = "";
     busy = true;
     try {
-      const params = new URLSearchParams({
-        key,
-        client_key: "tuman",
-        limit: "24",
-        media_filter: "tinygif,gif",
-        locale: "ru_RU",
-        contentfilter: "medium",
-      });
-      const path = q.trim() ? "search" : "featured";
-      if (q.trim()) params.set("q", q.trim());
-      const r = await fetch(`https://tenor.googleapis.com/v2/${path}?${params}`);
-      if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? "Tenor не принял ключ" : `Tenor ответил ${r.status}`);
-      const data = await r.json();
-      gifs = (data.results ?? []).map((g: any) => ({
-        id: g.id,
-        preview: g.media_formats?.tinygif?.url,
-        url: g.media_formats?.gif?.url ?? g.media_formats?.tinygif?.url,
-        title: g.content_description || "GIF",
-      })).filter((g: Gif) => g.preview && g.url);
+      const r = await invoke<Gif[]>("gif_search", { q });
+      if (my !== seq) return; // пришёл ответ на старый запрос
+      gifs = r;
+      noKey = false;
+      if (!r.length) err = q.trim() ? "Ничего не нашлось" : "";
     } catch (e) {
-      err = e instanceof Error ? e.message : String(e);
+      if (my !== seq) return;
+      const msg = String(e);
+      if (msg.includes("NO_KEY")) noKey = true;
+      else err = msg;
     } finally {
-      busy = false;
+      if (my === seq) busy = false;
     }
   }
 
   function onInput() {
     clearTimeout(timer);
-    timer = setTimeout(search, 400);
+    timer = setTimeout(search, 350);
   }
 
-  function saveKey(e: SubmitEvent) {
+  async function saveKey(e: SubmitEvent) {
     e.preventDefault();
-    key = keyDraft.trim();
-    localStorage.setItem("tuman-tenor-key", key);
-    search();
+    try {
+      await invoke("set_gif_key", { key: keyDraft });
+      keyDraft = "";
+      search();
+    } catch (er) {
+      err = String(er);
+    }
   }
 
-  $effect(() => {
-    if (key) search();
-  });
+  onMount(search);
 </script>
 
 <div class="bg" role="presentation" onclick={(e) => e.target === e.currentTarget && onClose()}>
   <div class="box glass">
-    {#if !key}
-      <form onsubmit={saveKey}>
+    {#if noKey}
+      {#if admin}
+        <form onsubmit={saveKey}>
+          <h3>Поиск гифок</h3>
+          <p>Нужен бесплатный ключ Tenor (сервис гифок от Google): developers.google.com/tenor, кнопка «Get a key». Впиши его один раз, друзьям он придёт сам.</p>
+          <input class="field" bind:value={keyDraft} placeholder="Ключ Tenor API" aria-label="Ключ Tenor API" />
+          <button class="go" disabled={!keyDraft.trim()}>Сохранить ключ</button>
+          {#if err}<p class="err">{err}</p>{/if}
+        </form>
+      {:else}
         <h3>Поиск гифок</h3>
-        <p>Для поиска нужен бесплатный ключ Tenor (это сервис гифок от Google). Получить: developers.google.com/tenor, кнопка «Get a key». Ключ хранится только у тебя.</p>
-        <input class="field" bind:value={keyDraft} placeholder="Ключ Tenor API" aria-label="Ключ Tenor API" />
-        <button class="go" disabled={!keyDraft.trim()}>Сохранить ключ</button>
-      </form>
+        <p>Гифки заработают, когда админ впишет ключ Tenor. Ему достаточно открыть это окно у себя.</p>
+      {/if}
     {:else}
       <!-- svelte-ignore a11y_autofocus -->
       <input class="field" bind:value={q} oninput={onInput} placeholder="Найти гифку" aria-label="Найти гифку" autofocus />
-      {#if err}<p class="err">{err} <button class="link" onclick={() => { key = ""; localStorage.removeItem("tuman-tenor-key"); }}>Сменить ключ</button></p>{/if}
+      {#if err}<p class="err">{err}</p>{/if}
       <div class="grid">
         {#each gifs as g (g.id)}
           <button class="cell" title={g.title} onclick={() => onPick(g.url, g.title)}>
@@ -164,13 +166,5 @@
     height: 100%;
     object-fit: cover;
     display: block;
-  }
-  .link {
-    border: 0;
-    background: none;
-    color: var(--text);
-    text-decoration: underline;
-    padding: 0;
-    font-size: 12px;
   }
 </style>

@@ -550,6 +550,12 @@ impl Audio {
             p.volume = v;
         }
     }
+    pub fn is_muted(&self) -> bool {
+        self.shared.muted.load(Ordering::Relaxed)
+    }
+    pub fn is_deafened(&self) -> bool {
+        self.shared.deafened.load(Ordering::Relaxed)
+    }
     pub fn is_transmitting(&self) -> bool {
         self.shared.transmitting.load(Ordering::Relaxed)
     }

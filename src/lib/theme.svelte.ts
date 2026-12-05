@@ -152,6 +152,17 @@ function luminance(h: string) {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
+/** Размер интерфейса: родной зум окна (как Ctrl+плюс). CSS-зум ломал высоту окна и перетаскивание. */
+let lastZoom = 0;
+function applyZoom(scale: number) {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  // Маленькие окна (призыв, оверлей) не масштабируем.
+  if (new URLSearchParams(location.search).has("view")) return;
+  if (scale === lastZoom) return;
+  lastZoom = scale;
+  import("@tauri-apps/api/webview").then(({ getCurrentWebview }) => getCurrentWebview().setZoom(scale / 100)).catch(() => {});
+}
+
 export function apply(t: Theme = theme.t) {
   const root = document.documentElement;
   const st = root.style;
@@ -186,8 +197,7 @@ export function apply(t: Theme = theme.t) {
   set("--font", FONTS.find((f) => f.id === t.font)!.css);
   set("--radius", `${t.radius}px`);
   set("--blur", `${t.blur}px`);
-  // zoom работает и в WebView2 (Windows), и в WebKit (Mac).
-  (st as CSSStyleDeclaration & { zoom: string }).zoom = t.scale === 100 ? "" : String(t.scale / 100);
+  applyZoom(t.scale);
 
   let url: string | null = null;
   if (t.bg === "custom" && theme.customBgUrl) url = theme.customBgUrl;

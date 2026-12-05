@@ -5,6 +5,7 @@ pub mod blobs;
 pub mod chat;
 pub mod faceit;
 pub mod game;
+pub mod gifs;
 pub mod net;
 pub mod keys;
 
@@ -45,9 +46,15 @@ struct Settings {
     /// Игровой режим: в игре окно закрывается целиком
     #[serde(default = "yes")]
     game_mode: bool,
-    /// Выгружать окно, если оно 60 сек без внимания
+    /// Выгружать окно из памяти, если Туман 60 сек свёрнут в трей
     #[serde(default = "yes")]
     unload_idle: bool,
+    /// Крестик: true = свернуть в трей, false = закрыть Туман совсем
+    #[serde(default = "yes")]
+    close_to_tray: bool,
+    /// Подсказку «Туман в трее» уже показали
+    #[serde(default)]
+    tray_hint_shown: bool,
     /// Свои игры: имя процесса → название
     #[serde(default)]
     games_extra: Vec<(String, String)>,
@@ -188,6 +195,8 @@ struct Me {
     noise: audio::Noise,
     volumes: std::collections::HashMap<String, f32>,
     voice: Option<String>,
+    muted: bool,
+    deafened: bool,
     input: Option<String>,
     output: Option<String>,
 }
@@ -196,7 +205,7 @@ struct Me {
 async fn get_me(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Me, String> {
     let net = core.net(&app).await?;
     let s = core.settings.lock().unwrap().clone();
-    Ok(Me { state: net.state(), open_mic: s.open_mic, noise: s.noise, volumes: s.volumes, voice: net.voice_group(), input: s.input, output: s.output })
+    Ok(Me { state: net.state(), open_mic: s.open_mic, noise: s.noise, volumes: s.volumes, voice: net.voice_group(), muted: core.audio.is_muted(), deafened: core.audio.is_deafened(), input: s.input, output: s.output })
 }
 
 fn clean_nick(nick: &str) -> Result<String, String> {
@@ -413,6 +422,12 @@ fn read_theme_file(path: String) -> Result<String, String> {
     std::fs::read_to_string(p).map_err(|_| "не удалось прочитать файл темы".to_string())
 }
 
+/// Закрыть Туман совсем (голос, трей, всё).
+#[tauri::command]
+fn exit_app(app: AppHandle) {
+    app.exit(0);
+}
+
 /// Первое окно за запуск показывает заставку, пересозданные (после игры) нет.
 #[tauri::command]
 fn first_window(core: State<'_, Arc<Core>>) -> bool {
@@ -423,6 +438,7 @@ fn first_window(core: State<'_, Arc<Core>>) -> bool {
 struct GameSettings {
     game_mode: bool,
     unload_idle: bool,
+    close_to_tray: bool,
     playing: Option<game::Playing>,
 }
 
@@ -430,15 +446,16 @@ struct GameSettings {
 async fn get_game_settings(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<GameSettings, String> {
     let playing = core.net(&app).await?.playing();
     let s = core.settings.lock().unwrap();
-    Ok(GameSettings { game_mode: s.game_mode, unload_idle: s.unload_idle, playing })
+    Ok(GameSettings { game_mode: s.game_mode, unload_idle: s.unload_idle, close_to_tray: s.close_to_tray, playing })
 }
 
 #[tauri::command]
-fn set_game_settings(core: State<'_, Arc<Core>>, game_mode: bool, unload_idle: bool) {
+fn set_game_settings(core: State<'_, Arc<Core>>, game_mode: bool, unload_idle: bool, close_to_tray: bool) {
     {
         let mut s = core.settings.lock().unwrap();
         s.game_mode = game_mode;
         s.unload_idle = unload_idle;
+        s.close_to_tray = close_to_tray;
     }
     core.save();
 }
@@ -674,6 +691,22 @@ fn set_faceit_nick(core: State<'_, Arc<Core>>, nick: String) -> Result<(), Strin
     core.save();
     refresh_faceit(core.inner().clone(), true);
     Ok(())
+}
+
+/// Поиск гифок. Ключ Tenor общий, его вписывает админ.
+#[tauri::command]
+async fn gif_search(app: AppHandle, core: State<'_, Arc<Core>>, q: String) -> Result<Vec<gifs::Gif>, String> {
+    let net = core.net(&app).await?;
+    let key = net.gif_key().ok_or_else(|| "NO_KEY".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || gifs::search(&key, &q))
+        .await
+        .map_err(err)?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_gif_key(app: AppHandle, core: State<'_, Arc<Core>>, key: String) -> Result<(), String> {
+    core.net(&app).await?.set_gif_key(&key).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -944,7 +977,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // Только одна копия Тумана: повторный запуск открывает уже работающий.
+    // (Кроме проверочного второго профиля TUMAN_PROFILE.)
+    if std::env::var("TUMAN_PROFILE").map(|p| p.is_empty()).unwrap_or(true) {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1035,19 +1074,35 @@ pub fn run() {
             }
             let Some(core) = window.app_handle().try_state::<Arc<Core>>() else { return };
             match event {
-                // Крестик прячет окно в трей, приложение продолжает работать.
+                // Крестик: свернуть в трей (по умолчанию) или закрыть совсем, как выбрано в настройках.
                 WindowEvent::CloseRequested { api, .. } => {
+                    let (to_tray, first) = {
+                        let mut s = core.settings.lock().unwrap();
+                        let first = !s.tray_hint_shown;
+                        s.tray_hint_shown = true;
+                        (s.close_to_tray, first)
+                    };
+                    if !to_tray {
+                        window.app_handle().exit(0);
+                        return;
+                    }
                     api.prevent_close();
                     let _ = window.hide();
+                    // Отсчёт «свёрнут в трей»: через минуту окно выгрузится из памяти.
                     *core.unfocused_since.lock().unwrap() = Some(Instant::now());
-                }
-                WindowEvent::Focused(true) => *core.unfocused_since.lock().unwrap() = None,
-                WindowEvent::Focused(false) => {
-                    let mut u = core.unfocused_since.lock().unwrap();
-                    if u.is_none() {
-                        *u = Some(Instant::now());
+                    if first {
+                        core.save();
+                        use tauri_plugin_notification::NotificationExt;
+                        let _ = window
+                            .app_handle()
+                            .notification()
+                            .builder()
+                            .title("Туман свернулся в трей")
+                            .body("Голос работает. Открыть: значок Тумана у часов. Закрыть совсем: правый клик по значку, «Выйти».")
+                            .show();
                     }
                 }
+                WindowEvent::Focused(true) => *core.unfocused_since.lock().unwrap() = None,
                 WindowEvent::Destroyed => *core.unfocused_since.lock().unwrap() = None,
                 _ => {}
             }
@@ -1066,6 +1121,7 @@ pub fn run() {
             write_theme_file,
             set_noise,
             first_window,
+            exit_app,
             get_game_settings,
             set_game_settings,
             mic_test,
@@ -1084,6 +1140,8 @@ pub fn run() {
             get_faceit,
             set_faceit_nick,
             set_faceit_key,
+            gif_search,
+            set_gif_key,
             read_theme_file,
             send_chat,
             list_messages,

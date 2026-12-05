@@ -144,9 +144,10 @@
   }
   let gameMode = $state(true);
   let unloadIdle = $state(true);
+  let closeToTray = $state(true);
   let playing: { name: string } | null = $state(null);
   async function saveGame() {
-    if (inTauri) await invoke("set_game_settings", { gameMode, unloadIdle });
+    if (inTauri) await invoke("set_game_settings", { gameMode, unloadIdle, closeToTray });
   }
   let testState = $state("");
 
@@ -170,9 +171,10 @@
     inputDev = me.input ?? "";
     outputDev = me.output ?? "";
     noise = me.noise;
-    const g = await invoke<{ game_mode: boolean; unload_idle: boolean; playing: { name: string } | null }>("get_game_settings");
+    const g = await invoke<{ game_mode: boolean; unload_idle: boolean; close_to_tray: boolean; playing: { name: string } | null }>("get_game_settings");
     gameMode = g.game_mode;
     unloadIdle = g.unload_idle;
+    closeToTray = g.close_to_tray;
     playing = g.playing;
     const e = await invoke<typeof ex & { sounds: Sound[]; sound_keys: string[] }>("get_extras");
     ex = { clip_secs: e.clip_secs, overlay: e.overlay, spatial: e.spatial, board_volume: e.board_volume };
@@ -393,7 +395,14 @@
 
         <div class="label">Игры</div>
         <label class="check"><input type="checkbox" bind:checked={gameMode} onchange={saveGame} /> Игровой режим: в игре окно Тумана закрывается целиком</label>
-        <label class="check"><input type="checkbox" bind:checked={unloadIdle} onchange={saveGame} /> Выгружать окно, если оно минуту без внимания</label>
+        <label class="check"><input type="checkbox" bind:checked={unloadIdle} onchange={saveGame} /> Освобождать память, когда Туман минуту свёрнут в трей</label>
+
+        <div class="label">Окно</div>
+        <label class="check"><input type="checkbox" bind:checked={closeToTray} onchange={saveGame} /> Крестик сворачивает Туман в трей (голос продолжает работать)</label>
+        <div class="hint">Если выключить, крестик закрывает Туман совсем, и друзья тебя не слышат.</div>
+        <div class="row">
+          <button class="btn danger" onclick={() => invoke("exit_app")} disabled={!inTauri}>Выйти из Тумана</button>
+        </div>
         <div class="hint">
           Голос, клавиша V и трей работают всегда. Окно вернётся по клику на значок в трее или само после игры.
           {playing ? `Сейчас: ${playing.name}.` : ""}
@@ -736,6 +745,10 @@
     font-weight: 700;
     font-size: 13px;
     white-space: nowrap;
+  }
+  .btn.danger {
+    background: var(--danger);
+    color: #fff;
   }
   .btn.acc {
     background: var(--accent);

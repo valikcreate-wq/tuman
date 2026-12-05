@@ -1,6 +1,7 @@
 <script lang="ts">
   // Экран «Заявки на вход» (макет Requests.dc.html). Видит только админ.
   import { invoke } from "@tauri-apps/api/core";
+  import { copyText } from "./clipboard";
 
   type Req = { id: string; nick: string; key: string; at: number };
   type Member = { id: string; nick: string; admin: boolean; online: boolean; me: boolean };
@@ -93,7 +94,7 @@
         {#if invite}
           <div class="code-box">
             <div class="code">{invite}</div>
-            <button class="ghost-btn" onclick={async () => { await navigator.clipboard.writeText(invite); copiedInvite = true; }}>
+            <button class="ghost-btn" onclick={async () => { copiedInvite = await copyText(invite); if (!copiedInvite) onError("Не вышло скопировать: выдели код мышкой и нажми Ctrl+C"); }}>
               {copiedInvite ? "Скопировано" : "Скопировать"}
             </button>
           </div>
@@ -123,7 +124,7 @@
         {#if adminCode}
           <div class="code-box">
             <div class="code">{adminCode}</div>
-            <button class="ghost-btn" onclick={async () => { await navigator.clipboard.writeText(adminCode); copiedAdmin = true; }}>
+            <button class="ghost-btn" onclick={async () => { copiedAdmin = await copyText(adminCode); if (!copiedAdmin) onError("Не вышло скопировать: выдели код мышкой и нажми Ctrl+C"); }}>
               {copiedAdmin ? "Скопировано" : "Скопировать"}
             </button>
           </div>

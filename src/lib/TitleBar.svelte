@@ -21,7 +21,7 @@
     <button aria-label="Развернуть" onclick={() => win?.toggleMaximize()}>
       <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" fill="none" stroke="currentColor"></rect></svg>
     </button>
-    <button aria-label="Закрыть в трей" class="close" onclick={() => win?.hide()}>
+    <button aria-label="Закрыть" title="Закрыть (что делает крестик, выбирается в настройках)" class="close" onclick={() => win?.close()}>
       <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" stroke="currentColor"></path></svg>
     </button>
   </div>

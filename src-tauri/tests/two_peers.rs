@@ -139,6 +139,10 @@ async fn access_and_voice() {
     mac.set_faceit_key("test-key-123").unwrap();
     wait_for("Жека получил ключ FACEIT от админа", 5, || zheka.faceit_key().as_deref() == Some("test-key-123")).await;
     assert!(zheka.set_faceit_key("мой-ключ").is_err());
+    // Ключ гифок тоже от админа, ключ FACEIT при этом не теряется.
+    mac.set_gif_key("gif-key-1").unwrap();
+    wait_for("Жека получил ключ гифок", 5, || zheka.gif_key().as_deref() == Some("gif-key-1")).await;
+    assert_eq!(zheka.faceit_key().as_deref(), Some("test-key-123"));
 
     // Админ сменил ник: Жека видит новый ник без переподключения.
     assert!(mac.set_nick("ЖЕКА".into()).is_err(), "админ не может взять ник друга");

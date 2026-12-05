@@ -953,10 +953,30 @@ impl Net {
     }
 
     pub fn set_faceit_key(&self, key: &str) -> Result<()> {
-        let admin = self.admin_key.read().unwrap().clone().ok_or_else(|| anyhow!("ключ FACEIT вписывает админ"))?;
-        let key: String = key.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-        let c = SignedConfig::issue(&admin, Config { faceit_key: key, ts: now_ms() });
-        self.update_roster(|r| r.set_config(c, &self.admin_pub));
+        self.edit_config(|c| c.faceit_key = clean_key(key))
+    }
+
+    /// Ключ Tenor для гифок от админа (общий для всех).
+    pub fn gif_key(&self) -> Option<String> {
+        self.roster.read().unwrap().config.as_ref().map(|c| c.config.gif_key.clone()).filter(|k| !k.is_empty())
+    }
+
+    pub fn set_gif_key(&self, key: &str) -> Result<()> {
+        self.edit_config(|c| c.gif_key = clean_key(key))
+    }
+
+    /// Поменять общую настройку от админа, сохранив остальные поля.
+    fn edit_config(&self, f: impl FnOnce(&mut Config)) -> Result<()> {
+        let admin = self.admin_key.read().unwrap().clone().ok_or_else(|| anyhow!("общие ключи вписывает админ"))?;
+        let mut c = self.roster.read().unwrap().config.as_ref().map(|c| c.config.clone()).unwrap_or(Config {
+            faceit_key: String::new(),
+            ts: 0,
+            gif_key: String::new(),
+        });
+        f(&mut c);
+        c.ts = now_ms().max(c.ts + 1);
+        let signed = SignedConfig::issue(&admin, c);
+        self.update_roster(|r| r.set_config(signed, &self.admin_pub));
         Ok(())
     }
 
@@ -1312,6 +1332,10 @@ impl Net {
         }
         Ok(())
     }
+}
+
+fn clean_key(k: &str) -> String {
+    k.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(100).collect()
 }
 
 fn id_of(conn: &Connection) -> PublicKey {

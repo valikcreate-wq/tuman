@@ -86,11 +86,11 @@ impl Detector {
     }
 }
 
-/// Сколько окно может быть без внимания, прежде чем его выгрузить.
+/// Сколько окно может пробыть свёрнутым в трей, прежде чем его выгрузить из памяти.
 pub const UNFOCUSED_UNLOAD: Duration = Duration::from_secs(60);
 pub const POLL: Duration = Duration::from_secs(2);
 
-/// Решение «выгрузить окно»: в игре или долго без внимания.
+/// Решение «выгрузить окно»: в игре или долго свёрнуто в трей.
 pub fn should_unload(snap: &Snapshot, unfocused_since: Option<Instant>, game_mode: bool, unload_idle: bool) -> bool {
     (game_mode && snap.in_game()) || (unload_idle && unfocused_since.is_some_and(|t| t.elapsed() >= UNFOCUSED_UNLOAD))
 }
@@ -131,7 +131,12 @@ mod os {
         fn GetMonitorInfoW(mon: HMONITOR, info: *mut MONITORINFO) -> i32;
         fn GetClassNameW(hwnd: HWND, name: *mut u16, max: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+        fn IsZoomed(hwnd: HWND) -> i32;
+        fn GetWindowLongW(hwnd: HWND, index: i32) -> i32;
     }
+
+    const GWL_STYLE: i32 = -16;
+    const WS_CAPTION: u32 = 0x00C0_0000;
 
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
@@ -153,6 +158,14 @@ mod os {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid == std::process::id() {
+                return false;
+            }
+            // Развёрнутое окно (браузер, проводник) на Windows вылезает за края монитора
+            // на несколько пикселей. Это не игра: игры на весь экран не «развёрнуты» и без заголовка.
+            if IsZoomed(hwnd) != 0 {
+                return false;
+            }
+            if (GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION) == WS_CAPTION {
                 return false;
             }
             let mut r = RECT::default();

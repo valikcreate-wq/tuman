@@ -119,6 +119,9 @@ impl SignedRevocation {
 pub struct Config {
     pub faceit_key: String,
     pub ts: u64,
+    /// Ключ Tenor для гифок. Пустой не пишется: так старые подписи остаются верными.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gif_key: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -133,7 +136,7 @@ impl SignedConfig {
         Self { config, sig }
     }
     pub fn verify(&self, admin_pub: &PublicKey) -> bool {
-        self.config.faceit_key.len() <= 100 && admin_pub.verify(&signing_bytes(CONFIG_CTX, &self.config), &self.sig).is_ok()
+        self.config.faceit_key.len() <= 100 && self.config.gif_key.len() <= 100 && admin_pub.verify(&signing_bytes(CONFIG_CTX, &self.config), &self.sig).is_ok()
     }
 }
 
