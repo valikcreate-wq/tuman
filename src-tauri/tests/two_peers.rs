@@ -79,6 +79,7 @@ async fn access_and_voice() {
 
     // 1. Валера: комп с ключом админа.
     let dir_mac = temp_dir("mac");
+    let dir_mac_path = dir_mac.clone();
     auth::save_admin_key(&dir_mac, &admin).unwrap();
     let (ev_mac, log_mac) = sink();
     let audio_mac = Audio::new();
@@ -256,6 +257,22 @@ async fn access_and_voice() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(faker.peer_count(), 0);
     assert!(mac.members().iter().all(|m| m.nick != "Хакер"));
+
+    // Прикол для Жеки: обои + скример на GIF, убирается сам после срабатывания.
+    let wall = mac.put_prank_file(b"wallpaper-bytes", "image/jpeg").unwrap();
+    let scr = mac.put_prank_file(b"screamer-bytes", "image/jpeg").unwrap();
+    assert!(zheka.put_prank_file(b"x", "image/jpeg").is_err(), "друг приколы не делает");
+    mac.set_prank(&zheka.id(), Some(wall.clone()), Some(scr.clone()), None, true).unwrap();
+    wait_for("прикол дошёл до Жеки вместе с файлами", 10, || zheka.my_prank().is_some()).await;
+    assert_eq!(zheka.prank_file(&scr.hash).as_deref(), Some(&b"screamer-bytes"[..]));
+    assert!(pc.prank_file(&scr.hash).is_none(), "у ПК прикола нет");
+    assert!(std::fs::read_to_string(dir_mac_path.join("pranks.json")).unwrap().contains(&zheka.id()), "прикол сохранён у админа");
+    zheka.prank_fired();
+    wait_for("Валера узнал, что Жека попался", 5, || has_event(&log_mac, "toast", |v| v.as_str().is_some_and(|t| t.contains("попался")))).await;
+    assert!(zheka.my_prank().is_none(), "после срабатывания всё убралось");
+    assert!(zheka.prank_file(&scr.hash).is_none(), "файлы скримера удалены");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(zheka.my_prank().is_none(), "снятый прикол не вернулся");
 
     // 9. Забрать доступ у Жеки.
     let zid = zheka.id();

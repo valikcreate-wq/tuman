@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::{
     audio::{Audio, Cue},
-    auth::{self, Cert, Config, Invites, Revocation, Roster, SignedCert, SignedConfig, SignedRevocation},
+    auth::{self, Cert, Config, FileRef, Invites, Prank, Revocation, Roster, SignedCert, SignedConfig, SignedPrank, SignedRevocation},
     chat::{self, Attachment, Group, Msg, SignedGroup, SignedMsg, Store, GENERAL},
     blobs::{self, Blobs},
     faceit::FaceitStats,
@@ -66,6 +66,12 @@ enum Ctrl {
         id: String,
         yes: bool,
     },
+    /// Прикол от админа (включить или снять)
+    Prank {
+        p: SignedPrank,
+    },
+    /// Друг попался: скример сработал
+    PrankFired,
     /// «Сообщить о баге»: комментарий и журнал, идёт только админу
     BugReport {
         text: String,
@@ -180,6 +186,11 @@ pub struct Net {
     playing: RwLock<Option<Playing>>,
     faceit: RwLock<Option<FaceitStats>>,
     blobs: Blobs,
+    /// У админа: приколы для друзей (кому, что, сработал ли)
+    pranks: Mutex<HashMap<PublicKey, SignedPrank>>,
+    prank_fired: Mutex<HashSet<PublicKey>>,
+    /// У друга: прикол, который на нём сейчас
+    my_prank: RwLock<Option<SignedPrank>>,
     audio: Arc<Audio>,
     events: EventSink,
 }
@@ -231,6 +242,9 @@ impl Net {
             playing: RwLock::new(None),
             faceit: RwLock::new(None),
             blobs: Blobs::new(&dir),
+            pranks: Mutex::new(load_json(&dir.join("pranks.json")).unwrap_or_default()),
+            prank_fired: Mutex::new(HashSet::new()),
+            my_prank: RwLock::new(load_json(&dir.join("my_prank.json"))),
             endpoint,
             admin_key: RwLock::new(auth::load_admin_key(&dir, &admin_pub)),
             roster: RwLock::new(Roster::load(&dir, &admin_pub)),
@@ -818,6 +832,152 @@ impl Net {
         Ok(())
     }
 
+    // ---------- Прикол ----------
+
+    /// Админ кладёт файл прикола (картинку, гифку, видео, звук) и получает его описание.
+    pub fn put_prank_file(&self, bytes: &[u8], mime: &str) -> Result<FileRef> {
+        if !self.is_admin() {
+            bail!("приколы делает админ");
+        }
+        let hash = self.blobs.put(bytes)?;
+        Ok(FileRef { hash, mime: mime.chars().take(80).collect(), size: bytes.len() as u64 })
+    }
+
+    fn save_pranks(&self) {
+        let p = self.pranks.lock().unwrap().clone();
+        save_json(&self.dir.join("pranks.json"), &p);
+    }
+
+    /// Включить прикол другу (или тому, кто ещё в заявках).
+    pub fn set_prank(&self, target: &str, wallpaper: Option<FileRef>, screamer: Option<FileRef>, sound: Option<FileRef>, auto_remove: bool) -> Result<()> {
+        let admin = self.admin_key.read().unwrap().clone().ok_or_else(|| anyhow!("приколы делает админ"))?;
+        let target: PublicKey = target.parse().map_err(|_| anyhow!("неверный ключ"))?;
+        if screamer.is_none() && wallpaper.is_none() {
+            bail!("выбери хотя бы обои или скример");
+        }
+        for f in [&wallpaper, &screamer, &sound].into_iter().flatten() {
+            if !self.blobs.has(&f.hash) {
+                bail!("файл прикола потерялся, выбери его ещё раз");
+            }
+        }
+        let p = SignedPrank::issue(&admin, Prank { target, active: true, wallpaper, screamer, sound, auto_remove, ts: now_ms() });
+        self.pranks.lock().unwrap().insert(target, p.clone());
+        self.prank_fired.lock().unwrap().remove(&target);
+        self.save_pranks();
+        self.send_prank_to(&target, p);
+        crate::tlog!("[прикол] включён для {}", self.nick_of(&target));
+        self.emit("pranks", self.pranks_view());
+        Ok(())
+    }
+
+    /// Убрать прикол: у друга удалится всё.
+    pub fn clear_prank(&self, target: &str) -> Result<()> {
+        let admin = self.admin_key.read().unwrap().clone().ok_or_else(|| anyhow!("приколы делает админ"))?;
+        let target: PublicKey = target.parse().map_err(|_| anyhow!("неверный ключ"))?;
+        self.clear_prank_key(&admin, target);
+        Ok(())
+    }
+
+    fn clear_prank_key(&self, admin: &SecretKey, target: PublicKey) {
+        let p = SignedPrank::issue(
+            admin,
+            Prank { target, active: false, wallpaper: None, screamer: None, sound: None, auto_remove: false, ts: now_ms() },
+        );
+        self.pranks.lock().unwrap().insert(target, p.clone());
+        self.save_pranks();
+        self.send_prank_to(&target, p);
+        crate::tlog!("[прикол] снят с {}", self.nick_of(&target));
+        self.emit("pranks", self.pranks_view());
+    }
+
+    fn send_prank_to(&self, target: &PublicKey, p: SignedPrank) {
+        if let Some(peer) = self.peers.read().unwrap().get(target) {
+            let _ = peer.ctrl.send(Ctrl::Prank { p });
+        }
+    }
+
+    /// Для админки: у кого какой прикол и сработал ли.
+    pub fn pranks_view(&self) -> Vec<serde_json::Value> {
+        let fired = self.prank_fired.lock().unwrap();
+        self.pranks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.prank.active)
+            .map(|(id, p)| serde_json::json!({ "id": id.to_string(), "fired": fired.contains(id), "auto_remove": p.prank.auto_remove }))
+            .collect()
+    }
+
+    /// У друга: что сейчас на нём (для окна).
+    pub fn my_prank(&self) -> Option<Prank> {
+        self.my_prank.read().unwrap().as_ref().filter(|p| p.prank.active).map(|p| p.prank.clone())
+    }
+
+    /// У друга: файл прикола (только из его прикола).
+    pub fn prank_file(&self, hash: &str) -> Option<Vec<u8>> {
+        let ok = self.my_prank.read().unwrap().as_ref().is_some_and(|p| p.prank.active && p.hashes().iter().any(|h| h == hash));
+        if ok { self.blobs.get(hash) } else { None }
+    }
+
+    /// Друг нажал ловушку: сообщить админу, при «убрать само» снять у себя.
+    pub fn prank_fired(&self) {
+        let roster = self.roster.read().unwrap();
+        for (id, p) in self.peers.read().unwrap().iter() {
+            if roster.cert_of(id).is_some_and(|c| c.cert.admin) {
+                let _ = p.ctrl.send(Ctrl::PrankFired);
+            }
+        }
+        drop(roster);
+        let auto = self.my_prank.read().unwrap().as_ref().is_some_and(|p| p.prank.auto_remove);
+        if auto {
+            self.drop_my_prank();
+        }
+    }
+
+    fn drop_my_prank(&self) {
+        let old = self.my_prank.write().unwrap().take();
+        if let Some(old) = old {
+            for h in old.hashes() {
+                self.blobs.remove(&h);
+            }
+        }
+        let _ = std::fs::remove_file(self.dir.join("my_prank.json"));
+        self.emit("prank", serde_json::Value::Null);
+    }
+
+    /// Пришёл прикол от админа: проверить подпись, скачать файлы, включить или снять.
+    async fn receive_prank(&self, p: SignedPrank, conn: &Connection) {
+        if p.prank.target != self.me() || !p.verify(&self.admin_pub) {
+            return;
+        }
+        if self.my_prank.read().unwrap().as_ref().is_some_and(|old| old.prank.ts >= p.prank.ts) {
+            return;
+        }
+        if !p.prank.active {
+            self.drop_my_prank();
+            // Запомним снятие, чтобы старый прикол не вернулся.
+            *self.my_prank.write().unwrap() = Some(p.clone());
+            save_json(&self.dir.join("my_prank.json"), &p);
+            return;
+        }
+        for h in p.hashes() {
+            if self.blobs.has(&h) {
+                continue;
+            }
+            match request_blob(conn, &h, "prank").await {
+                Ok(bytes) => {
+                    if self.blobs.put_verified(&h, &bytes).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        save_json(&self.dir.join("my_prank.json"), &p);
+        *self.my_prank.write().unwrap() = Some(p.clone());
+        self.emit("prank", &p.prank);
+    }
+
     // ---------- Сообщить о баге ----------
 
     /// Отправить журнал админам, кто сейчас в сети. Вернёт, скольким ушло.
@@ -912,7 +1072,12 @@ impl Net {
     async fn serve_blob(&self, from: PublicKey, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
         let req = recv.read_to_end(256).await?;
         let (hash, gid): (String, String) = serde_json::from_slice(&req)?;
-        let ok = self.in_group(&gid, &from) && self.store.references(&gid, &hash);
+        let ok = if gid == "prank" {
+            // Файл прикола отдаём только тому, на кого прикол.
+            self.pranks.lock().unwrap().get(&from).is_some_and(|p| p.prank.active && p.hashes().contains(&hash))
+        } else {
+            self.in_group(&gid, &from) && self.store.references(&gid, &hash)
+        };
         match self.blobs.get(&hash).filter(|_| ok) {
             Some(bytes) => {
                 send.write_all(&(bytes.len() as u64).to_be_bytes()).await?;
@@ -1255,6 +1420,9 @@ impl Net {
         let _ = tx.send(Ctrl::Roster { roster });
         let _ = tx.send(self.presence());
         let _ = tx.send(Ctrl::Sync { have: self.store.have() });
+        if let Some(p) = self.pranks.lock().unwrap().get(&id).cloned() {
+            let _ = tx.send(Ctrl::Prank { p });
+        }
         self.emit("members", self.members());
 
         // Приём голоса.
@@ -1330,6 +1498,23 @@ impl Net {
                         );
                     }
                 }
+                Ok(Ctrl::Prank { p }) => self.receive_prank(p, conn).await,
+                Ok(Ctrl::PrankFired) => {
+                    let who = id_of(conn);
+                    if self.is_admin() && self.pranks.lock().unwrap().get(&who).is_some_and(|p| p.prank.active) {
+                        self.prank_fired.lock().unwrap().insert(who);
+                        let nick = self.nick_of(&who);
+                        crate::tlog!("[прикол] {nick} попался");
+                        self.emit("toast", format!("{nick} попался на прикол"));
+                        let auto = self.pranks.lock().unwrap().get(&who).is_some_and(|p| p.prank.auto_remove);
+                        if auto {
+                            if let Some(admin) = self.admin_key.read().unwrap().clone() {
+                                self.clear_prank_key(&admin, who);
+                            }
+                        }
+                        self.emit("pranks", self.pranks_view());
+                    }
+                }
                 Ok(Ctrl::BugReport { text, log }) => {
                     if self.is_admin() {
                         let nick = self.nick_of(&id_of(&conn));
@@ -1384,6 +1569,16 @@ impl Net {
             self.redial.notify_one();
         }
         Ok(())
+    }
+}
+
+fn load_json<T: serde::de::DeserializeOwned>(p: &std::path::Path) -> Option<T> {
+    std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn save_json(p: &std::path::Path, v: &impl Serialize) {
+    if let Ok(b) = serde_json::to_vec(v) {
+        let _ = std::fs::write(p, b);
     }
 }
 

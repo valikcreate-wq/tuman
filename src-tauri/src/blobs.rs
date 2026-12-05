@@ -44,6 +44,11 @@ impl Blobs {
     pub fn get(&self, h: &str) -> Option<Vec<u8>> {
         std::fs::read(self.path(h)?).ok()
     }
+    pub fn remove(&self, h: &str) {
+        if let Some(p) = self.path(h) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
     pub fn has(&self, h: &str) -> bool {
         self.path(h).is_some_and(|p| p.exists())
     }

@@ -1,6 +1,6 @@
 [package]
 name = "tuman"
-version = "0.3.1"
+version = "0.4.0"
 description = "Туман: закрытый голосовой чат для друзей"
 authors = ["Валера"]
 edition = "2024"

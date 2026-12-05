@@ -222,6 +222,8 @@
       }
     }).then((f) => offs.push(f));
     listen<Group[]>("groups", (e) => (groups = e.payload)).then((f) => offs.push(f));
+    listen<Prank | null>("prank", (e) => loadPrank(e.payload)).then((f) => offs.push(f));
+    invoke<Prank | null>("get_my_prank").then(loadPrank).catch(() => {});
     listen<{ muted: boolean; deafened: boolean }>("voice-state", (e) => {
       muted = e.payload.muted;
       deafened = e.payload.deafened;
@@ -270,6 +272,45 @@
   function openInvite() {
     if (me.admin) showAccess = true;
     else say("Коды приглашения даёт админ. Попроси его, и он пришлёт код другу.");
+  }
+
+  // ---------- прикол (если админ включил его на мне) ----------
+  type FileRef = { hash: string; mime: string; size: number };
+  type Prank = { wallpaper: FileRef | null; screamer: FileRef | null; sound: FileRef | null; auto_remove: boolean };
+  let prank: Prank | null = $state(null);
+  let prankUrls = $state({ wallpaper: "", screamer: "", sound: "" });
+  let screaming = $state(false);
+  let screamCanClose = $state(false);
+  async function loadPrank(p: Prank | null) {
+    for (const u of Object.values(prankUrls)) if (u) URL.revokeObjectURL(u);
+    prankUrls = { wallpaper: "", screamer: "", sound: "" };
+    prank = p;
+    if (!p) return;
+    const url = async (f: FileRef | null) => {
+      if (!f) return "";
+      const buf = await invoke<ArrayBuffer>("prank_file", { hash: f.hash });
+      return URL.createObjectURL(new Blob([buf], { type: f.mime }));
+    };
+    prankUrls = { wallpaper: await url(p.wallpaper), screamer: await url(p.screamer), sound: await url(p.sound) };
+  }
+  function onGifButton() {
+    if (prank?.screamer) {
+      screaming = true;
+      screamCanClose = false;
+      setTimeout(() => (screamCanClose = true), 1200);
+      if (prankUrls.sound) {
+        const a = new Audio(prankUrls.sound);
+        a.volume = 1; // на полную громкость Тумана
+        a.play().catch(() => {});
+      }
+      return;
+    }
+    showGifs = !showGifs;
+  }
+  function closeScream() {
+    if (!screamCanClose) return;
+    screaming = false;
+    invoke("prank_fired").catch(() => {});
   }
 
   // ---------- файлы и гифки ----------
@@ -375,7 +416,7 @@
 </script>
 
 <div class="app">
-  <div class="bg" aria-hidden="true"></div>
+  <div class="bg" aria-hidden="true" style:background-image={prankUrls.wallpaper ? `url(${prankUrls.wallpaper})` : null}></div>
   <div class="tint" aria-hidden="true"></div>
 
   <div class="shell">
@@ -543,7 +584,7 @@
           <div class="composer">
             <label for="msg" class="sr-only">Сообщение</label>
             <input id="msg" onpaste={onPaste} bind:value={draft} placeholder="Написать в #{cur.name.toLowerCase()}" autocomplete="off" maxlength="4000" />
-            <button type="button" class="c-btn gif" aria-label="Гифки" onclick={() => (showGifs = !showGifs)}>GIF</button>
+            <button type="button" class="c-btn gif" aria-label="Гифки" onclick={onGifButton}>GIF</button>
             <input bind:this={fileInput} type="file" multiple hidden onchange={(e) => { if (e.currentTarget.files) sendFiles(e.currentTarget.files); e.currentTarget.value = ""; }} />
             <button type="button" class="c-btn" aria-label="Прикрепить файл или картинку" title="Файл или картинка до 25 МБ (можно вставить Ctrl+V или перетащить)" disabled={sending} onclick={() => fileInput?.click()}>
               <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="9" cy="9" r="2"></circle><path d="m21 15-5-5L5 21"></path></svg>
@@ -572,6 +613,17 @@
 
   {#if showAccess && me.admin}
     <AccessPanel {requests} {members} onClose={() => (showAccess = false)} onError={say} />
+  {/if}
+
+  {#if screaming && prankUrls.screamer}
+    <div class="scream" role="presentation" onclick={closeScream}>
+      {#if prank?.screamer?.mime.startsWith("video/")}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video src={prankUrls.screamer} autoplay playsinline onloadeddata={(e) => (e.currentTarget.volume = 1)}></video>
+      {:else}
+        <img src={prankUrls.screamer} alt="" />
+      {/if}
+    </div>
   {/if}
 
   {#if showGifs}<GifPicker admin={me.admin} onPick={pickGif} onClose={() => (showGifs = false)} />{/if}
@@ -936,6 +988,31 @@
     text-overflow: ellipsis;
     font-size: 11px;
     color: var(--muted);
+  }
+  .scream {
+    position: fixed;
+    inset: 0;
+    z-index: 500;
+    background: #000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .scream img,
+  .scream video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    animation: jump 0.18s cubic-bezier(0.2, 1.6, 0.4, 1) both;
+  }
+  @keyframes jump {
+    from {
+      transform: scale(0.4);
+    }
+    to {
+      transform: scale(1);
+    }
   }
   .chat.drag {
     outline: 2px dashed var(--accent);

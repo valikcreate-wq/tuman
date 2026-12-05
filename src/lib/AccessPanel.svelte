@@ -2,6 +2,9 @@
   // Экран «Заявки на вход» (макет Requests.dc.html). Видит только админ.
   import { invoke } from "@tauri-apps/api/core";
   import { copyText } from "./clipboard";
+  import { listen } from "@tauri-apps/api/event";
+  import { onMount } from "svelte";
+  import PrankDialog from "./PrankDialog.svelte";
 
   type Req = { id: string; nick: string; key: string; at: number };
   type Member = { id: string; nick: string; admin: boolean; online: boolean; me: boolean };
@@ -19,6 +22,22 @@
   let adminCode = $state("");
   let copiedAdmin = $state(false);
   let confirmRevoke: Member | null = $state(null);
+  // Меню друга и приколы
+  let menuFor: Member | null = $state(null);
+  let prankFor: { id: string; nick: string; thenAccept: boolean } | null = $state(null);
+  type PrankState = { id: string; fired: boolean; auto_remove: boolean };
+  let pranks: PrankState[] = $state([]);
+  const prankOf = (id: string) => pranks.find((p) => p.id === id);
+  onMount(() => {
+    invoke<PrankState[]>("list_pranks").then((p) => (pranks = p)).catch(() => {});
+    const off = listen<PrankState[]>("pranks", (e) => (pranks = e.payload));
+    return () => off.then((f) => f());
+  });
+  async function prankDone() {
+    const p = prankFor;
+    prankFor = null;
+    if (p?.thenAccept) await respond(p.id, true);
+  }
 
   function ago(ts: number) {
     const m = Math.round((Date.now() - ts) / 60000);
@@ -81,6 +100,7 @@
               <div class="meta">ключ {r.key} · {ago(r.at)}</div>
             </div>
             <button class="ghost-btn" onclick={() => respond(r.id, false)}>Отклонить</button>
+            <button class="ghost-btn" title="Принять, а у него будет прикол" onclick={() => (prankFor = { id: r.id, nick: r.nick, thenAccept: true })}>С приколом</button>
             <button class="acc-btn" onclick={() => respond(r.id, true)}>Принять</button>
           </div>
         {/each}
@@ -102,13 +122,13 @@
         {/if}
         <div class="chips">
           {#each members as m (m.id)}
-            <button class="chip" disabled={m.me} title={m.me ? "Это ты" : "Забрать доступ"} onclick={() => (confirmRevoke = m)}>
+            <button class="chip" disabled={m.me} title={m.me ? "Это ты" : "Прикол или забрать доступ"} onclick={() => (menuFor = m)}>
               <span class="dot" class:on={m.online}></span>
-              {m.nick}{m.admin ? " · админ" : ""}{m.me ? " (ты)" : ""}
+              {m.nick}{m.admin ? " · админ" : ""}{m.me ? " (ты)" : ""}{prankOf(m.id) ? (prankOf(m.id)?.fired ? " · попался" : " · прикол ждёт") : ""}
             </button>
           {/each}
         </div>
-        <div class="hint">Нажми на друга, чтобы забрать доступ. Его ключ перестанет пускать внутрь у всех.</div>
+        <div class="hint">Нажми на друга: прикол или забрать доступ.</div>
       </section>
 
       <section>
@@ -132,6 +152,28 @@
       </section>
     </div>
   </div>
+
+  {#if menuFor}
+    {@const m = menuFor}
+    <div class="modal-bg" role="presentation" onclick={(e) => e.target === e.currentTarget && (menuFor = null)}>
+      <div class="confirm glass">
+        <h3>{m.nick}</h3>
+        <div class="menu">
+          {#if prankOf(m.id)}
+            <button class="ghost-btn" onclick={() => act(async () => { await invoke("clear_prank", { target: m.id }); menuFor = null; })}>Убрать прикол</button>
+          {:else}
+            <button class="ghost-btn" onclick={() => { prankFor = { id: m.id, nick: m.nick, thenAccept: false }; menuFor = null; }}>Прикол...</button>
+          {/if}
+          <button class="danger-btn" onclick={() => { confirmRevoke = m; menuFor = null; }}>Забрать доступ</button>
+          <button class="ghost-btn" onclick={() => (menuFor = null)}>Отмена</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if prankFor}
+    <PrankDialog target={prankFor.id} nick={prankFor.nick} onDone={prankDone} onClose={() => (prankFor = null)} {onError} />
+  {/if}
 
   {#if confirmRevoke}
     <div class="modal-bg" role="presentation">
@@ -332,6 +374,15 @@
     color: var(--text);
     font-size: 14px;
     outline: none;
+  }
+  .menu {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .menu button {
+    height: 40px;
   }
   .confirm {
     width: 380px;

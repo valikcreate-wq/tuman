@@ -769,6 +769,59 @@ fn set_faceit_nick(core: State<'_, Arc<Core>>, nick: String) -> Result<(), Strin
     Ok(())
 }
 
+// ---------- Прикол ----------
+
+/// Админ загружает файл прикола. Тело: байты, тип в заголовке x-mime.
+#[tauri::command]
+async fn put_prank_file(app: AppHandle, core: State<'_, Arc<Core>>, request: tauri::ipc::Request<'_>) -> Result<auth::FileRef, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("файл не дошёл".into()) };
+    let mime = header(&request, "x-mime");
+    if !(mime.starts_with("image/") || mime.starts_with("video/") || mime.starts_with("audio/")) {
+        return Err("подходят картинки, гифки, видео и звук".into());
+    }
+    core.net(&app).await?.put_prank_file(bytes, &mime).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_prank(
+    app: AppHandle,
+    core: State<'_, Arc<Core>>,
+    target: String,
+    wallpaper: Option<auth::FileRef>,
+    screamer: Option<auth::FileRef>,
+    sound: Option<auth::FileRef>,
+    auto_remove: bool,
+) -> Result<(), String> {
+    core.net(&app).await?.set_prank(&target, wallpaper, screamer, sound, auto_remove).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_prank(app: AppHandle, core: State<'_, Arc<Core>>, target: String) -> Result<(), String> {
+    core.net(&app).await?.clear_prank(&target).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_pranks(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Vec<serde_json::Value>, String> {
+    Ok(core.net(&app).await?.pranks_view())
+}
+
+#[tauri::command]
+async fn get_my_prank(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<Option<auth::Prank>, String> {
+    Ok(core.net(&app).await?.my_prank())
+}
+
+#[tauri::command]
+async fn prank_file(app: AppHandle, core: State<'_, Arc<Core>>, hash: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = core.net(&app).await?.prank_file(&hash).ok_or("нет файла")?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+async fn prank_fired(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<(), String> {
+    core.net(&app).await?.prank_fired();
+    Ok(())
+}
+
 /// Поиск гифок. Ключ Tenor общий, его вписывает админ.
 #[tauri::command]
 async fn gif_search(app: AppHandle, core: State<'_, Arc<Core>>, q: String) -> Result<Vec<gifs::Gif>, String> {
@@ -1344,6 +1397,13 @@ pub fn run() {
             set_faceit_nick,
             set_faceit_key,
             gif_search,
+            put_prank_file,
+            set_prank,
+            clear_prank,
+            list_pranks,
+            get_my_prank,
+            prank_file,
+            prank_fired,
             set_gif_key,
             read_theme_file,
             send_chat,

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 const CERT_CTX: &[u8] = b"tuman/cert/v1\0";
 const REVOKE_CTX: &[u8] = b"tuman/revoke/v1\0";
 const CONFIG_CTX: &[u8] = b"tuman/config/v1\0";
+const PRANK_CTX: &[u8] = b"tuman/prank/v1\0";
 pub const INVITE_PREFIX: &str = "TUMAN-";
 const ADMIN_CODE_PREFIX: &str = "TUMAN-ADMIN-";
 pub const INVITE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -137,6 +138,51 @@ impl SignedConfig {
     }
     pub fn verify(&self, admin_pub: &PublicKey) -> bool {
         self.config.faceit_key.len() <= 100 && self.config.gif_key.len() <= 100 && admin_pub.verify(&signing_bytes(CONFIG_CTX, &self.config), &self.sig).is_ok()
+    }
+}
+
+// ---------- Прикол для друга ----------
+
+/// Файл прикола: картинка, гифка, видео или звук (по хешу, лежит в blobs).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FileRef {
+    pub hash: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+/// Прикол для одного друга: свои обои и скример на кнопке GIF.
+/// Подписан админом: сам друг его не уберёт и никто не подделает.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Prank {
+    pub target: PublicKey,
+    pub active: bool,
+    pub wallpaper: Option<FileRef>,
+    pub screamer: Option<FileRef>,
+    pub sound: Option<FileRef>,
+    /// Убрать всё само после первого срабатывания
+    pub auto_remove: bool,
+    pub ts: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SignedPrank {
+    pub prank: Prank,
+    pub sig: Signature,
+}
+
+impl SignedPrank {
+    pub fn issue(admin: &SecretKey, prank: Prank) -> Self {
+        let sig = admin.sign(&signing_bytes(PRANK_CTX, &prank));
+        Self { prank, sig }
+    }
+    pub fn verify(&self, admin_pub: &PublicKey) -> bool {
+        let files = [&self.prank.wallpaper, &self.prank.screamer, &self.prank.sound];
+        files.iter().all(|f| f.as_ref().is_none_or(|f| f.hash.len() == 64 && f.mime.len() <= 80))
+            && admin_pub.verify(&signing_bytes(PRANK_CTX, &self.prank), &self.sig).is_ok()
+    }
+    pub fn hashes(&self) -> Vec<String> {
+        [&self.prank.wallpaper, &self.prank.screamer, &self.prank.sound].iter().filter_map(|f| f.as_ref().map(|f| f.hash.clone())).collect()
     }
 }
 
