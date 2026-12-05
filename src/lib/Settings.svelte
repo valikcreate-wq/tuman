@@ -87,6 +87,51 @@
   let nickDraft = $state("");
   let noise = $state("mid");
   let latency = $state("min");
+  // Клавиши и звуки событий
+  type Binds = { ptt: string | null; mute: string | null; deafen: string | null; clip: string | null; summon: string | null };
+  let binds: Binds = $state({ ptt: "V", mute: null, deafen: null, clip: "F8", summon: "F9" });
+  let allKeys: string[] = $state([]);
+  let cueFiles: string[] = $state([]);
+  const ACTIONS: [keyof Binds, string][] = [
+    ["ptt", "Говорить (зажать)"],
+    ["mute", "Выключить / включить микрофон"],
+    ["deafen", "Выключить / включить звук"],
+    ["clip", "Сохранить клип"],
+    ["summon", "Позвать группу"],
+  ];
+  const CUES: [string, string][] = [
+    ["join", "Кто-то зашёл в голос"],
+    ["leave", "Кто-то вышел из голоса"],
+    ["mute", "Микрофон выключен"],
+    ["unmute", "Микрофон включён"],
+    ["deafen", "Звук выключен"],
+    ["undeafen", "Звук включён"],
+  ];
+  const keyName = (k: string) => (k === "Mouse4" ? "Мышь: боковая назад" : k === "Mouse5" ? "Мышь: боковая вперёд" : k.startsWith("Num") ? "Цифра " + k.slice(3) + " (справа)" : k);
+  async function setBind(action: keyof Binds, key: string) {
+    const next = { ...binds, [action]: key || null };
+    // Одна клавиша = одно действие: у другого действия она снимается.
+    for (const [a] of ACTIONS) if (a !== action && key && next[a] === key) next[a] = null;
+    binds = await invoke<Binds>("set_binds", { binds: next });
+  }
+  let cueInput: HTMLInputElement | undefined = $state();
+  let cueFor = "";
+  async function pickCue(e: Event) {
+    const f = (e.target as HTMLInputElement).files?.[0];
+    (e.target as HTMLInputElement).value = "";
+    if (!f) return;
+    try {
+      await invoke("set_cue_file", new Uint8Array(await f.arrayBuffer()), { headers: { "x-cue": cueFor, "x-name": encodeURIComponent(f.name) } });
+      if (!cueFiles.includes(cueFor)) cueFiles = [...cueFiles, cueFor];
+      invoke("test_cue", { id: cueFor });
+    } catch (err) {
+      say(String(err));
+    }
+  }
+  async function clearCue(id: string) {
+    await invoke("clear_cue_file", { id });
+    cueFiles = cueFiles.filter((x) => x !== id);
+  }
   let agc = $state(true);
   let cues = $state(true);
   let level = $state(0);
@@ -200,6 +245,10 @@
     devices = await invoke<Devices>("list_devices");
     const me = await invoke<{ input: string | null; output: string | null; noise: string; latency: string; agc: boolean; cues: boolean }>("get_me");
     latency = me.latency;
+    const b = await invoke<{ binds: Binds; keys: string[]; cue_files: string[] }>("get_binds");
+    binds = b.binds;
+    allKeys = b.keys;
+    cueFiles = b.cue_files;
     agc = me.agc;
     cues = me.cues;
     inputDev = me.input ?? "";
@@ -469,12 +518,28 @@
         </div>
 
         <div class="label">Горячие клавиши</div>
-        <div class="keys">
-          <div><kbd>V</kbd> говорить (push-to-talk)</div>
-          <div><kbd>F8</kbd> сохранить клип</div>
-          <div><kbd>F9</kbd> позвать группу: «Зайди, заебал»</div>
-        </div>
-        <div class="hint">Клавиши не перехватываются: игра и другие программы их тоже получают.</div>
+        {#each ACTIONS as [a, label]}
+          <div class="snd">
+            <span class="grow">{label}</span>
+            <select class="keysel" value={binds[a] ?? ""} onchange={(e) => setBind(a, e.currentTarget.value)} aria-label={label}>
+              <option value="">нет</option>
+              {#each allKeys as k}<option value={k}>{keyName(k)}</option>{/each}
+            </select>
+          </div>
+        {/each}
+        <div class="hint">Клавиши не перехватываются: игра и другие программы их тоже получают. Боковые кнопки мыши удобны, как в TeamSpeak.</div>
+
+        <div class="label">Звуки событий</div>
+        <input bind:this={cueInput} type="file" accept=".mp3,.wav,.ogg,audio/*" hidden onchange={pickCue} />
+        {#each CUES as [id, label]}
+          <div class="snd">
+            <button class="mini play" title="Послушать" onclick={() => invoke("test_cue", { id })}>▶</button>
+            <span class="grow">{label}{cueFiles.includes(id) ? " · свой звук" : ""}</span>
+            <button class="btn small-btn" onclick={() => { cueFor = id; cueInput?.click(); }}>Свой файл</button>
+            {#if cueFiles.includes(id)}<button class="mini" title="Вернуть стандартный" onclick={() => clearCue(id)}>×</button>{/if}
+          </div>
+        {/each}
+        <div class="hint">Их слышишь только ты. Можно поставить свою запись голосом, например «Микрофон выключен», mp3/wav/ogg до 5 секунд.</div>
 
         <div class="label">Клипы (F8)</div>
         <div class="seg">
@@ -827,6 +892,11 @@
     font-weight: 700;
     padding: 0;
   }
+  .small-btn {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
   .meter {
     height: 6px;
     margin-bottom: 8px;
@@ -839,24 +909,6 @@
     height: 100%;
     background: linear-gradient(90deg, var(--ok), var(--accent) 75%, var(--danger));
     transition: width 0.08s linear;
-  }
-  .keys {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-size: 13px;
-  }
-  kbd {
-    display: inline-block;
-    min-width: 26px;
-    margin-right: 6px;
-    padding: 2px 6px;
-    border-radius: 6px;
-    border: 1px solid var(--line2);
-    background: var(--panel);
-    font-family: ui-monospace, monospace;
-    font-size: 12px;
-    text-align: center;
   }
   .snd {
     display: flex;

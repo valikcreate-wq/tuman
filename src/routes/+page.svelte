@@ -222,6 +222,10 @@
       }
     }).then((f) => offs.push(f));
     listen<Group[]>("groups", (e) => (groups = e.payload)).then((f) => offs.push(f));
+    listen<{ muted: boolean; deafened: boolean }>("voice-state", (e) => {
+      muted = e.payload.muted;
+      deafened = e.payload.deafened;
+    }).then((f) => offs.push(f));
     listen<string>("toast", (e) => say(e.payload)).then((f) => offs.push(f));
     listen<StateV>("state", (e) => {
       me = e.payload;

@@ -46,6 +46,12 @@ struct Settings {
     agc: bool,
     #[serde(default = "yes")]
     cues: bool,
+    /// Свои клавиши: говорить, микрофон, звук, клип, призыв
+    #[serde(default)]
+    binds: keys::Binds,
+    /// Свои звуки событий: событие → расширение файла в папке cues
+    #[serde(default)]
+    cue_files: std::collections::HashMap<String, String>,
     /// Громкость друзей для меня: ключ компа → 0.0..2.0
     #[serde(default)]
     volumes: std::collections::HashMap<String, f32>,
@@ -406,6 +412,9 @@ fn set_voice(core: State<'_, Arc<Core>>, open_mic: bool, muted: bool, deafened: 
     core.audio.set_open_mic(open_mic);
     if core.audio.is_muted() != muted {
         core.audio.cue(if muted { audio::Cue::Mute } else { audio::Cue::Unmute });
+    }
+    if core.audio.is_deafened() != deafened {
+        core.audio.cue(if deafened { audio::Cue::Deafen } else { audio::Cue::Undeafen });
     }
     core.audio.set_muted(muted);
     core.audio.set_deafened(deafened);
@@ -785,13 +794,120 @@ async fn set_faceit_key(app: AppHandle, core: State<'_, Arc<Core>>, key: String)
 
 fn refresh_keys(core: &Core) {
     let s = core.settings.lock().unwrap();
-    let mut list = keys::default_bindings();
+    let mut list = s.binds.list();
     for snd in &s.sounds {
         if let Some(k) = &snd.key {
-            list.push((k.clone(), keys::Action::Sound(snd.id.clone())));
+            if !s.binds.uses(k) {
+                list.push((k.clone(), keys::Action::Sound(snd.id.clone())));
+            }
         }
     }
     *core.keys.write().unwrap() = list;
+}
+
+/// Микрофон или звук переключили клавишей: звук-подсказка и обновить кнопки в окне.
+fn toggle_voice(app: &AppHandle, core: &Core, deafen: bool) {
+    if deafen {
+        let on = !core.audio.is_deafened();
+        core.audio.set_deafened(on);
+        core.audio.cue(if on { audio::Cue::Deafen } else { audio::Cue::Undeafen });
+    } else {
+        let on = !core.audio.is_muted();
+        core.audio.set_muted(on);
+        core.audio.cue(if on { audio::Cue::Mute } else { audio::Cue::Unmute });
+    }
+    let _ = app.emit(
+        "voice-state",
+        serde_json::json!({ "muted": core.audio.is_muted(), "deafened": core.audio.is_deafened() }),
+    );
+}
+
+fn cue_path(core: &Core, id: &str, ext: &str) -> PathBuf {
+    core.data_dir.join("cues").join(format!("{id}.{ext}"))
+}
+
+fn load_custom_cues(core: &Core) {
+    let files = core.settings.lock().unwrap().cue_files.clone();
+    for (id, ext) in files {
+        let Some(c) = audio::Cue::from_id(&id) else { continue };
+        if let Ok(bytes) = std::fs::read(cue_path(core, &id, &ext)) {
+            if let Ok(pcm) = audio::decode_sound(bytes, &ext) {
+                core.audio.set_custom_cue(c, Some(pcm));
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct BindsView {
+    binds: keys::Binds,
+    keys: Vec<&'static str>,
+    cue_files: Vec<String>,
+}
+
+#[tauri::command]
+fn get_binds(core: State<'_, Arc<Core>>) -> BindsView {
+    let s = core.settings.lock().unwrap();
+    BindsView { binds: s.binds.clone(), keys: keys::ACTION_KEYS.to_vec(), cue_files: s.cue_files.keys().cloned().collect() }
+}
+
+/// Переназначить клавиши. Звук, у которого была та же клавиша, её теряет.
+#[tauri::command]
+fn set_binds(core: State<'_, Arc<Core>>, binds: keys::Binds) -> keys::Binds {
+    let b = binds.sanitize();
+    {
+        let mut s = core.settings.lock().unwrap();
+        for snd in s.sounds.iter_mut() {
+            if snd.key.as_deref().is_some_and(|k| b.uses(k)) {
+                snd.key = None;
+            }
+        }
+        s.binds = b.clone();
+    }
+    core.save();
+    refresh_keys(&core);
+    b
+}
+
+/// Свой звук для события. Тело: файл (mp3/wav/ogg до 5 сек), имя в заголовке x-name.
+#[tauri::command]
+fn set_cue_file(core: State<'_, Arc<Core>>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("файл не дошёл".into()) };
+    let id = header(&request, "x-cue");
+    let c = audio::Cue::from_id(&id).ok_or("нет такого события")?;
+    let name = header(&request, "x-name");
+    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+    if !["mp3", "wav", "ogg"].contains(&ext.as_str()) {
+        return Err("подходят только mp3, wav и ogg".into());
+    }
+    let pcm = audio::decode_sound(bytes.clone(), &ext).map_err(|e| e.to_string())?;
+    let dir = core.data_dir.join("cues");
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    if let Some(old) = core.settings.lock().unwrap().cue_files.get(&id) {
+        let _ = std::fs::remove_file(cue_path(&core, &id, old));
+    }
+    std::fs::write(cue_path(&core, &id, &ext), bytes).map_err(err)?;
+    core.audio.set_custom_cue(c, Some(pcm));
+    core.settings.lock().unwrap().cue_files.insert(id, ext);
+    core.save();
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_cue_file(core: State<'_, Arc<Core>>, id: String) {
+    let Some(c) = audio::Cue::from_id(&id) else { return };
+    core.audio.set_custom_cue(c, None);
+    if let Some(ext) = core.settings.lock().unwrap().cue_files.remove(&id) {
+        let _ = std::fs::remove_file(cue_path(&core, &id, &ext));
+    }
+    core.save();
+}
+
+#[tauri::command]
+fn test_cue(core: State<'_, Arc<Core>>, id: String) {
+    if let Some(c) = audio::Cue::from_id(&id) {
+        core.audio.cue(c);
+    }
 }
 
 #[derive(Serialize)]
@@ -915,6 +1031,9 @@ fn set_sound_key(core: State<'_, Arc<Core>>, id: String, key: Option<String>) ->
     if let Some(k) = &key {
         if !keys::SOUND_KEYS.contains(&k.as_str()) {
             return Err("эту клавишу назначить нельзя".into());
+        }
+        if core.settings.lock().unwrap().binds.uses(k) {
+            return Err(format!("{k} уже занята другим действием в «Горячих клавишах»"));
         }
     }
     {
@@ -1122,6 +1241,7 @@ pub fn run() {
                 set_overlay(&handle, true);
             }
             refresh_keys(&core);
+            load_custom_cues(&core);
             let (h2, c2) = (handle.clone(), core.clone());
             keys::start(
                 core_audio,
@@ -1132,6 +1252,8 @@ pub fn run() {
                     keys::Action::Sound(id) => {
                         let _ = play_sound_now(&c2, &id);
                     }
+                    keys::Action::Mute => toggle_voice(&h2, &c2, false),
+                    keys::Action::Deafen => toggle_voice(&h2, &c2, true),
                     keys::Action::Ptt => {}
                 }),
             );
@@ -1201,6 +1323,11 @@ pub fn run() {
             report_bug,
             mic_level,
             set_voice_extras,
+            get_binds,
+            set_binds,
+            set_cue_file,
+            clear_cue_file,
+            test_cue,
             mic_test_state,
             set_volume,
             get_extras,

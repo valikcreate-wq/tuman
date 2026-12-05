@@ -143,12 +143,31 @@ struct Spatial {
 /// Направление 0..8: 0 спереди, 2 справа, 4 сзади, 6 слева (по часовой стрелке через 45°).
 pub const NO_POSITION: u8 = 255;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cue {
     Join,
     Leave,
     Mute,
     Unmute,
+    Deafen,
+    Undeafen,
+}
+
+impl Cue {
+    pub const ALL: [Cue; 6] = [Cue::Join, Cue::Leave, Cue::Mute, Cue::Unmute, Cue::Deafen, Cue::Undeafen];
+    pub fn id(self) -> &'static str {
+        match self {
+            Cue::Join => "join",
+            Cue::Leave => "leave",
+            Cue::Mute => "mute",
+            Cue::Unmute => "unmute",
+            Cue::Deafen => "deafen",
+            Cue::Undeafen => "undeafen",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<Cue> {
+        Cue::ALL.into_iter().find(|c| c.id() == s)
+    }
 }
 const MAX_ITD: f32 = 0.0006 * RATE as f32;
 
@@ -337,6 +356,8 @@ struct Shared {
     /// Звуки событий (вход, выход, микрофон): только себе
     cues: Mutex<VecDeque<f32>>,
     cues_on: AtomicBool,
+    /// Свои звуки событий (например, голосом «Микрофон выключен»)
+    custom_cues: Mutex<HashMap<Cue, Vec<f32>>>,
     noise: AtomicU8,
     test: Mutex<MicTest>,
     volumes: Mutex<HashMap<[u8; 32], f32>>,
@@ -581,6 +602,7 @@ impl Audio {
             agc: AtomicBool::new(true),
             cues: Mutex::new(VecDeque::new()),
             cues_on: AtomicBool::new(true),
+            custom_cues: Mutex::new(HashMap::new()),
             noise: AtomicU8::new(2),
             test: Mutex::new(MicTest::Idle),
             volumes: Mutex::new(HashMap::new()),
@@ -700,16 +722,22 @@ impl Audio {
         if !self.shared.cues_on.load(Ordering::Relaxed) {
             return;
         }
+        let mut q = self.shared.cues.lock().unwrap();
+        if q.len() > RATE as usize * 2 {
+            return; // не копим очередь звуков
+        }
+        if let Some(pcm) = self.shared.custom_cues.lock().unwrap().get(&c) {
+            q.extend(pcm.iter().map(|x| x * 0.9));
+            return;
+        }
         let notes: &[f32] = match c {
             Cue::Join => &[660.0, 880.0],
             Cue::Leave => &[880.0, 587.0],
             Cue::Mute => &[392.0],
             Cue::Unmute => &[587.0],
+            Cue::Deafen => &[392.0, 294.0],
+            Cue::Undeafen => &[294.0, 392.0],
         };
-        let mut q = self.shared.cues.lock().unwrap();
-        if q.len() > RATE as usize {
-            return; // не копим очередь писков
-        }
         for &f in notes {
             let n = RATE as usize * 70 / 1000;
             for i in 0..n {
@@ -717,6 +745,18 @@ impl Audio {
                 // Плавно нарастает и затухает: без щелчков.
                 let env = (i as f32 / 240.0).min(1.0) * (1.0 - i as f32 / n as f32);
                 q.push_back((t * f * std::f32::consts::TAU).sin() * 0.12 * env);
+            }
+        }
+    }
+    /// Свой звук для события (уже раскодирован в 48 кГц моно) или None, чтобы вернуть сигнал.
+    pub fn set_custom_cue(&self, c: Cue, pcm: Option<Vec<f32>>) {
+        let mut m = self.shared.custom_cues.lock().unwrap();
+        match pcm {
+            Some(p) => {
+                m.insert(c, p);
+            }
+            None => {
+                m.remove(&c);
             }
         }
     }
